@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Package fetch downloads tool assets over HTTP and verifies their SHA-256
-// checksums.
+// Package fetch downloads tool assets and npm tarballs over HTTP and verifies
+// their SHA-256 checksums and SHA-512 integrity digests.
 package fetch
 
 import (
@@ -37,6 +37,13 @@ type Client struct {
 
 // New returns a Client that uses http.DefaultClient.
 func New() *Client { return &Client{} }
+
+func (c *Client) userAgent() string {
+	if c != nil && c.UserAgent != "" {
+		return c.UserAgent
+	}
+	return "jig"
+}
 
 // Download saves url to dest without verifying its content. dest is only
 // replaced once the download completes.
@@ -95,11 +102,7 @@ func (c *Client) stream(ctx context.Context, url string, w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("download %s: %w", url, err)
 	}
-	userAgent := c.UserAgent
-	if userAgent == "" {
-		userAgent = "jig"
-	}
-	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("User-Agent", c.userAgent())
 
 	client := c.HTTP
 	if client == nil {
