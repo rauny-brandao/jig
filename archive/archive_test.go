@@ -8,6 +8,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"errors"
 	"io"
@@ -229,7 +230,11 @@ func writeZip(t *testing.T, entries []entry) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write([]byte(e.body)); err != nil {
+		body := e.body
+		if e.typeflag == tar.TypeSymlink {
+			body = cmp.Or(e.body, e.link)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -325,6 +330,209 @@ func assertFile(t *testing.T, path, body string, perm fs.FileMode) {
 	if info.Mode().Perm() != perm {
 		t.Errorf("%s mode = %v, want %v", path, info.Mode().Perm(), perm)
 	}
+}
+
+func TestExtractRejectsChainedRelativeSymlinkEscapes(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{"zip", "tar.gz"} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "a/", typeflag: tar.TypeDir},
+				{name: "a/b", typeflag: tar.TypeSymlink, link: ".."},
+				{name: "a/b/c", typeflag: tar.TypeSymlink, link: ".."},
+				{name: "a/b/c/evil", body: "evil", mode: 0o755, typeflag: tar.TypeReg},
+			}
+			var src string
+			if format == "zip" {
+				src = writeZip(t, entries)
+			} else {
+				src = writeTarGz(t, entries)
+			}
+			dest := filepath.Join(t.TempDir(), "dest")
+			_, err := archive.Extractor{}.Extract(src, format, dest)
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(dest), "evil")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("evil outside destination exists or Lstat failed unexpectedly: %v", err)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsSymlinkToSymlinkEscapeAndCycle(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, tt := range []struct {
+		name    string
+		entries []entry
+	}{
+		{
+			name: "symlink target escape",
+			entries: []entry{
+				{name: "a/link1", typeflag: tar.TypeSymlink, link: ".."},
+				{name: "a/x/link2", typeflag: tar.TypeSymlink, link: "../link1/.."},
+			},
+		},
+		{
+			name: "symlink cycle",
+			entries: []entry{
+				{name: "a/one", typeflag: tar.TypeSymlink, link: "two"},
+				{name: "a/two", typeflag: tar.TypeSymlink, link: "one"},
+			},
+		},
+	} {
+		for _, format := range []manifest.Format{"zip", "tar.gz"} {
+			t.Run(tt.name+"/"+string(format), func(t *testing.T) {
+				var src string
+				if format == "zip" {
+					src = writeZip(t, tt.entries)
+				} else {
+					src = writeTarGz(t, tt.entries)
+				}
+				_, err := archive.Extractor{}.Extract(src, format, t.TempDir())
+				if !errors.Is(err, archive.ErrUnsafePath) {
+					t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+				}
+			})
+		}
+	}
+}
+
+func TestExtractRejectsDuplicateSymlinkEntries(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{"zip", "tar.gz"} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "a/link", typeflag: tar.TypeSymlink, link: "../../evil"},
+				{name: "a/link", typeflag: tar.TypeSymlink, link: "safe"},
+			}
+			var src string
+			if format == "zip" {
+				src = writeZip(t, entries)
+			} else {
+				src = writeTarGz(t, entries)
+			}
+			dest := filepath.Join(t.TempDir(), "dest")
+			_, err := archive.Extractor{}.Extract(src, format, dest)
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+			if _, err := os.Lstat(filepath.Join(dest, "a", "link")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("duplicate symlink target was created or Lstat failed unexpectedly: %v", err)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsSymlinkAncestorOrdering(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{"zip", "tar.gz"} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "a/b/d", typeflag: tar.TypeSymlink, link: "safe"},
+				{name: "a/b", typeflag: tar.TypeSymlink, link: "safe"},
+			}
+			var src string
+			if format == "zip" {
+				src = writeZip(t, entries)
+			} else {
+				src = writeTarGz(t, entries)
+			}
+			dest := filepath.Join(t.TempDir(), "dest")
+			_, err := archive.Extractor{}.Extract(src, format, dest)
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+			for _, name := range []string{"a/b/d", "a/b"} {
+				if _, err := os.Lstat(filepath.Join(dest, filepath.FromSlash(name))); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("partial symlink %q was created or Lstat failed unexpectedly: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractRejectsPreexistingSymlinkAncestors(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{"zip", "tar.gz"} {
+		for _, tt := range []struct {
+			name    string
+			entries []entry
+		}{
+			{"directory", []entry{{name: "ancestor/child", typeflag: tar.TypeDir}}},
+			{"file", []entry{{name: "ancestor/file", body: "x", mode: 0o755, typeflag: tar.TypeReg}}},
+			{"symlink", []entry{{name: "ancestor/link", typeflag: tar.TypeSymlink, link: "safe"}}},
+		} {
+			t.Run(string(format)+"/"+tt.name, func(t *testing.T) {
+				dest := t.TempDir()
+				outside := t.TempDir()
+				if err := os.Symlink(outside, filepath.Join(dest, "ancestor")); err != nil {
+					t.Fatal(err)
+				}
+				var src string
+				if format == "zip" {
+					src = writeZip(t, tt.entries)
+				} else {
+					src = writeTarGz(t, tt.entries)
+				}
+				_, err := archive.Extractor{}.Extract(src, format, dest)
+				if !errors.Is(err, archive.ErrUnsafePath) {
+					t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+				}
+			})
+		}
+	}
+
+	for _, tt := range []struct {
+		name    string
+		entries []entry
+	}{
+		{"hard link", []entry{{name: "source", body: "x", mode: 0o755, typeflag: tar.TypeReg}, {name: "ancestor/link", typeflag: tar.TypeLink, link: "source"}}},
+	} {
+		t.Run("tar.gz/"+tt.name, func(t *testing.T) {
+			dest := t.TempDir()
+			outside := t.TempDir()
+			if err := os.Symlink(outside, filepath.Join(dest, "ancestor")); err != nil {
+				t.Fatal(err)
+			}
+			src := writeTarGz(t, tt.entries)
+			_, err := archive.Extractor{}.Extract(src, "tar.gz", dest)
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsHardLinkSourcesThatAreSymlinksOrDirectories(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, tt := range []struct {
+		name    string
+		entries []entry
+	}{
+		{"symlink source", []entry{{name: "source", typeflag: tar.TypeSymlink, link: "real"}, {name: "link", typeflag: tar.TypeLink, link: "source"}}},
+		{"directory source", []entry{{name: "source", typeflag: tar.TypeDir}, {name: "link", typeflag: tar.TypeLink, link: "source"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := writeTarGz(t, tt.entries)
+			_, err := archive.Extractor{}.Extract(src, "tar.gz", t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+
+	t.Run("pre-existing symlink source", func(t *testing.T) {
+		dest := t.TempDir()
+		if err := os.Symlink("real", filepath.Join(dest, "source")); err != nil {
+			t.Fatal(err)
+		}
+		src := writeTarGz(t, []entry{{name: "link", typeflag: tar.TypeLink, link: "source"}})
+		_, err := archive.Extractor{}.Extract(src, "tar.gz", dest)
+		if !errors.Is(err, archive.ErrUnsafePath) {
+			t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+		}
+	})
 }
 
 func skipWithoutSymlinks(t *testing.T) {
