@@ -29,7 +29,7 @@ type NodeRuntime struct{}
 var _nodeRuntimeFields = fields{required: []string{"channel"}, optional: []string{"default"}}
 
 // Kind implements jig.Handler.
-func (NodeRuntime) Kind() jig.Kind { return "node-runtime" }
+func (NodeRuntime) Kind() jig.Kind { return manifest.KindNodeRuntime }
 
 // Validate implements jig.Handler.
 func (NodeRuntime) Validate(e manifest.Extra) error {
@@ -109,7 +109,7 @@ const _sha512Prefix = "sha512-"
 var _npmGlobalFields = fields{optional: []string{"version", "integrity"}}
 
 // Kind implements jig.Handler.
-func (NPMGlobal) Kind() jig.Kind { return "npm-global" }
+func (NPMGlobal) Kind() jig.Kind { return manifest.KindNPMGlobal }
 
 // Validate implements jig.Handler.
 func (NPMGlobal) Validate(e manifest.Extra) error {
@@ -237,11 +237,28 @@ func (h NPMGlobal) Remove(ctx context.Context, env jig.Env, e manifest.Extra) er
 	})
 }
 
-// nodeChannel finds the channel of the node-runtime extra that e requires.
+// NodeChannel finds the node-runtime extra listed in e.Requires and returns
+// its channel. A nil manifest and a runtime without a channel are errors.
+func NodeChannel(m *manifest.Manifest, e manifest.Extra) (string, error) {
+	if m == nil {
+		return "", errors.New("manifest is nil")
+	}
+	return nodeChannelLookup(m.Extra, e)
+}
+
+// nodeChannel finds the runtime channel through the handler environment.
 func nodeChannel(env jig.Env, e manifest.Extra) (string, error) {
+	return nodeChannelLookup(env.Extra, e)
+}
+
+func nodeChannelLookup(lookup func(string) (manifest.Extra, bool), e manifest.Extra) (string, error) {
 	for _, req := range e.Requires {
-		if runtime, ok := env.Extra(req); ok && runtime.Kind == string(NodeRuntime{}.Kind()) {
-			return runtime.Param("channel"), nil
+		if runtime, ok := lookup(req); ok && runtime.Kind == manifest.KindNodeRuntime {
+			channel := runtime.Param("channel")
+			if channel == "" {
+				return "", fmt.Errorf("node-runtime %q has an empty channel", runtime.Name)
+			}
+			return channel, nil
 		}
 	}
 	return "", fmt.Errorf("npm-global %q must require a node-runtime extra", e.Name)

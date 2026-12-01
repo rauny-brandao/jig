@@ -27,7 +27,7 @@ type GhExtension struct{}
 var _ghExtensionFields = fields{required: []string{"repo"}, optional: []string{"version"}}
 
 // Kind implements jig.Handler.
-func (GhExtension) Kind() jig.Kind { return "gh-extension" }
+func (GhExtension) Kind() jig.Kind { return manifest.KindGhExtension }
 
 // Validate implements jig.Handler.
 func (GhExtension) Validate(e manifest.Extra) error { return _ghExtensionFields.validate(e) }

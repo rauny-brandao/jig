@@ -42,7 +42,7 @@ type Action struct {
 	Asset    manifest.Asset
 	Extra    manifest.Extra
 	// Blocked is set when the action cannot run, for example because an
-	// item it requires is neither installed nor planned. Apply fails a
+	// item it requires is neither installed nor planned to run. Apply fails a
 	// blocked action without running it.
 	Blocked error
 }
@@ -94,7 +94,7 @@ func Not(f Filter) Filter {
 type PlanOptions struct {
 	// Select limits the plan to the items it matches. Nil means every
 	// item. Requirements are still checked against every item, so a
-	// selected item whose requirement is neither installed nor selected is
+	// selected item whose requirement is neither installed nor planned to run is
 	// blocked.
 	Select Filter
 	// Force reinstalls items that are already installed and not outdated,
@@ -103,6 +103,9 @@ type PlanOptions struct {
 	// Downgrade picks which items newer than their pin are replaced with
 	// the pinned version. Nil means none: newer items are left alone.
 	Downgrade Filter
+	// SkipBlocked omits actions whose requirements are neither installed nor
+	// planned to run instead of leaving them as blocked actions that Apply fails.
+	SkipBlocked bool
 }
 
 // Plan turns statuses into the actions that bring the machine in line with
@@ -136,6 +139,9 @@ func (j *Jig) Plan(statuses []Status, opts PlanOptions) Plan {
 		plan.Actions = append(plan.Actions, actionFor(op, s))
 	}
 	blockUnmetRequirements(&plan, statuses)
+	if opts.SkipBlocked {
+		plan.Actions = slices.DeleteFunc(plan.Actions, func(a Action) bool { return a.Blocked != nil })
+	}
 	return plan
 }
 
@@ -182,7 +188,7 @@ func actionFor(op Op, s Status) Action {
 }
 
 // blockUnmetRequirements marks install actions whose requirements will be
-// neither installed nor installed earlier in the plan.
+// neither installed nor planned to run in the plan.
 func blockUnmetRequirements(plan *Plan, statuses []Status) {
 	present := map[string]bool{}
 	for _, s := range statuses {
@@ -190,8 +196,27 @@ func blockUnmetRequirements(plan *Plan, statuses []Status) {
 			present[s.Name] = true
 		}
 	}
-	for _, a := range plan.Actions {
-		present[a.Name] = true
+	for {
+		changed := false
+		for _, a := range plan.Actions {
+			if present[a.Name] {
+				continue
+			}
+			ready := true
+			for _, req := range a.Extra.Requires {
+				if !present[req] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				present[a.Name] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
 	}
 	for i, a := range plan.Actions {
 		for _, req := range a.Extra.Requires {

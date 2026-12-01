@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/rauny-brandao/jig/fetch"
+	"github.com/rauny-brandao/jig/internal/check"
 	"github.com/rauny-brandao/jig/manifest"
 )
 
@@ -245,11 +246,14 @@ type Dirs struct {
 }
 
 // InstallInfo describes an item that was just installed, for post-install
-// hooks. Asset and Path are set only for tools.
+// hooks. Env is always set. Asset and Path are set for tools. Extra is set
+// for extras.
 type InstallInfo struct {
 	Name    string
 	Version string
+	Env     Env `json:"-"`
 	Asset   manifest.Asset
+	Extra   manifest.Extra
 	// Path is the installed binary, or the SDK directory for FormatSDK.
 	Path string
 }
@@ -384,6 +388,46 @@ func (j *Jig) BinaryPath(asset manifest.Asset) string {
 // SDKPath returns where a FormatSDK asset's directory is installed.
 func (j *Jig) SDKPath(asset manifest.Asset) string {
 	return filepath.Join(j.dirs.Base, filepath.FromSlash(cmp.Or(asset.InstallDir, asset.SDKDir)))
+}
+
+// PathDirs returns the directories that should be added to PATH: Dirs.Bin,
+// followed by binary directories for platform-applicable, non-symlinked
+// FormatSDK tools in sorted tool-name order. Duplicate cleaned directories
+// are emitted once.
+func (j *Jig) PathDirs(m *manifest.Manifest) []string {
+	bin := filepath.Clean(j.dirs.Bin)
+	result := []string{bin}
+	seen := map[string]bool{bin: true}
+	if m == nil {
+		return result
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Tools)) {
+		tool := m.Tools[name]
+		asset, ok := tool.Asset(j.platform.Key())
+		if !ok || asset.ArchiveFormat != manifest.FormatSDK || asset.SymlinkBin {
+			continue
+		}
+		if err := j.validateSDKLayout(asset); err != nil {
+			continue
+		}
+		if !check.IsLocalPath(cmp.Or(asset.InstallDir, asset.SDKDir)) {
+			continue
+		}
+		if asset.BinaryPath != "" {
+			if !check.IsLocalPath(asset.BinaryPath) {
+				continue
+			}
+		} else if !check.IsLocalPath(asset.BinaryName) {
+			continue
+		}
+		dir := filepath.Clean(filepath.Dir(j.BinaryPath(asset)))
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		result = append(result, dir)
+	}
+	return result
 }
 
 // sdkRelBinaryPath returns the executable path relative to an SDK directory.

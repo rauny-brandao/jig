@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -265,6 +266,45 @@ func TestStatusChecksTheSDKBinary(t *testing.T) {
 	}
 	if want := filepath.Join(_dirs.Base, "my-sdk", "bin", "sdk"); j.BinaryPath(asset) != want {
 		t.Errorf("BinaryPath = %q, want %q", j.BinaryPath(asset), want)
+	}
+}
+
+func TestInstallInfoJSONMarshal(t *testing.T) {
+	if _, err := json.Marshal(jig.InstallInfo{Name: "x", Version: "1.0.0", Env: jig.Env{}}); err != nil {
+		t.Fatalf("json.Marshal(InstallInfo) = %v", err)
+	}
+}
+
+func TestPathDirs(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	if got := j.PathDirs(nil); !slices.Equal(got, []string{_dirs.Bin}) {
+		t.Errorf("PathDirs(nil) = %v", got)
+	}
+
+	m := &manifest.Manifest{Tools: map[string]manifest.Tool{
+		"binary":      {Version: "1.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": {ArchiveFormat: manifest.FormatBinary, BinaryName: "binary"}}},
+		"z-sdk":       {Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": {ArchiveFormat: manifest.FormatSDK, SDKDir: "z-sdk", BinaryName: "z"}}},
+		"a-sdk":       {Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": {ArchiveFormat: manifest.FormatSDK, SDKDir: "a-sdk", InstallDir: "custom", BinaryPath: "runtime/bin/other", BinaryName: "a"}}},
+		"linked":      {Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": {ArchiveFormat: manifest.FormatSDK, SDKDir: "linked", BinaryName: "linked", SymlinkBin: true}}},
+		"unsupported": {Version: "2.0.0", Platforms: map[string]manifest.Asset{"darwin_arm64": {ArchiveFormat: manifest.FormatSDK, SDKDir: "darwin-sdk", BinaryName: "unsupported"}}},
+		"shared":      {Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": {ArchiveFormat: manifest.FormatSDK, SDKDir: "a-sdk", InstallDir: "custom", BinaryPath: "runtime/bin/other", BinaryName: "shared"}}},
+		"unsafe":      {Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": {ArchiveFormat: manifest.FormatSDK, SDKDir: "unsafe-sdk", BinaryPath: "../../../../usr/local/bin/x", BinaryName: "unsafe"}}},
+	}}
+	uncleanedDirs := _dirs
+	uncleanedDirs.Bin = filepath.FromSlash("/home/dev/.jig/bin/.")
+	uncleaned, err := jig.New(env.Deps(), uncleanedDirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := uncleaned.PathDirs(nil); !slices.Equal(got, []string{filepath.Clean(uncleanedDirs.Bin)}) {
+		t.Errorf("PathDirs(nil, uncleaned Bin) = %v", got)
+	}
+
+	got := j.PathDirs(m)
+	want := []string{filepath.Clean(_dirs.Bin), filepath.Join(_dirs.Base, "custom", "runtime", "bin"), filepath.Join(_dirs.Base, "z-sdk", "bin")}
+	if !slices.Equal(got, want) {
+		t.Errorf("PathDirs() = %v, want %v", got, want)
 	}
 }
 
@@ -640,8 +680,15 @@ func TestApplyInstallsAndReplacesAnSDK(t *testing.T) {
 	if calls := env.Extractor.Calls(); len(calls) != 1 || calls[0].Format != "zip" {
 		t.Errorf("extractor calls = %+v, want one zip extraction", calls)
 	}
-	if len(hooked) != 1 || hooked[0].Path != sdkDir || hooked[0].Version != "2.0.0" {
+	if len(hooked) != 1 {
+		t.Fatalf("post-install hook calls = %d, want 1: %+v", len(hooked), hooked)
+	}
+	if hooked[0].Path != sdkDir || hooked[0].Version != "2.0.0" {
 		t.Errorf("post-install hook got %+v", hooked)
+	}
+	wantSDK := filepath.Join(sdkDir, "bin", "sdk")
+	if got := hooked[0].Env.Command("sdk"); got != wantSDK {
+		t.Errorf("tool post-install Env.Command(sdk) = %q, want %q", got, wantSDK)
 	}
 }
 
