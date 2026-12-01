@@ -180,6 +180,9 @@ func (j *Jig) installedVersion(ctx context.Context, tool manifest.Tool, asset ma
 	if !j.deps.FS.Exists(bin) {
 		return ""
 	}
+	if asset.ArchiveFormat == manifest.FormatSDK && asset.SymlinkBin && !j.deps.FS.Exists(j.sdkBinaryPath(asset)) {
+		return ""
+	}
 	result, err := j.deps.Runner.Run(ctx, bin, tool.VerifyCommand[1:]...)
 	if err != nil || result.ExitCode != 0 {
 		return ""

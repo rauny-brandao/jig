@@ -5,13 +5,16 @@
 package jig
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
+	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,15 +30,26 @@ type FS interface {
 	ReadFile(name string) ([]byte, error)
 	WriteFile(name string, data []byte, perm fs.FileMode) error
 	MkdirAll(path string, perm fs.FileMode) error
-	// Exists reports whether anything exists at path.
+	// Exists reports whether anything exists at path. Implementations use
+	// Lstat semantics: a final symlink exists even when its target is missing.
 	Exists(path string) bool
-	// Remove deletes path and everything below it. A missing path is not
-	// an error.
+	// Remove deletes path and everything below it, using Lstat semantics so a
+	// final symlink is removed itself rather than its target. A missing path is
+	// not an error.
 	Remove(path string) error
 	// Rename moves a file or directory, replacing an existing file at
-	// newpath.
+	// newpath. It operates on symlinks themselves without following a final
+	// symlink.
 	Rename(oldpath, newpath string) error
 	Chmod(name string, mode fs.FileMode) error
+}
+
+// Symlinker is an optional interface implemented by FS implementations
+// that support symbolic links, used by FormatSDK assets with SymlinkBin.
+// On Windows, creating symlinks requires Developer Mode or the
+// SeCreateSymbolicLinkPrivilege.
+type Symlinker interface {
+	Symlink(oldname, newname string) error
 }
 
 // Fetcher downloads a URL to a local file.
@@ -87,7 +101,8 @@ type Deps struct {
 
 // Dirs are the directories jig manages.
 type Dirs struct {
-	// Base holds SDK-format tools, each under Base/<sdk_dir>.
+	// Base holds SDK-format tools, each under Base/<install_dir>, or Base/<sdk_dir>
+	// when InstallDir is empty.
 	Base string
 	// Bin holds installed binaries.
 	Bin string
@@ -222,18 +237,106 @@ func New(deps Deps, dirs Dirs, platform manifest.Platform, opts ...Option) (*Jig
 	return j, nil
 }
 
-// BinaryPath returns where the asset's binary is installed: inside the SDK
-// directory for FormatSDK, otherwise in the bin directory.
+// BinaryPath returns where the asset's binary is installed: in Dirs.Bin for
+// a symlinked FormatSDK, otherwise inside the SDK directory for FormatSDK,
+// and in Dirs.Bin for other formats.
 func (j *Jig) BinaryPath(asset manifest.Asset) string {
 	if asset.ArchiveFormat == manifest.FormatSDK {
-		return filepath.Join(j.SDKPath(asset), "bin", asset.BinaryName)
+		if asset.SymlinkBin {
+			return filepath.Join(j.dirs.Bin, asset.BinaryName)
+		}
+		return j.sdkBinaryPath(asset)
 	}
 	return filepath.Join(j.dirs.Bin, asset.BinaryName)
 }
 
 // SDKPath returns where a FormatSDK asset's directory is installed.
 func (j *Jig) SDKPath(asset manifest.Asset) string {
-	return filepath.Join(j.dirs.Base, filepath.FromSlash(asset.SDKDir))
+	return filepath.Join(j.dirs.Base, filepath.FromSlash(cmp.Or(asset.InstallDir, asset.SDKDir)))
+}
+
+// sdkRelBinaryPath returns the executable path relative to an SDK directory.
+func (j *Jig) sdkRelBinaryPath(asset manifest.Asset) string {
+	return filepath.FromSlash(cmp.Or(asset.BinaryPath, path.Join("bin", asset.BinaryName)))
+}
+
+// sdkBinaryPath returns the executable path inside an installed SDK directory.
+func (j *Jig) sdkBinaryPath(asset manifest.Asset) string {
+	return filepath.Join(j.SDKPath(asset), j.sdkRelBinaryPath(asset))
+}
+
+func isAbsPath(p string) bool {
+	return filepath.IsAbs(p) || filepath.VolumeName(p) != "" ||
+		strings.HasPrefix(p, string(filepath.Separator)) || strings.HasPrefix(p, "/")
+}
+
+func isPathBelow(a, b string) bool {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	rel, err := filepath.Rel(b, a)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func pathsOverlap(a, b string) bool {
+	return isPathBelow(a, b) || isPathBelow(b, a)
+}
+
+// sdkSymlinkTarget returns a safe symlink target for a symlinked FormatSDK.
+func (j *Jig) sdkSymlinkTarget(asset manifest.Asset) (string, error) {
+	baseRooted, binRooted := isAbsPath(j.dirs.Base), isAbsPath(j.dirs.Bin)
+	if baseRooted != binRooted {
+		return "", errors.New("Dirs.Base and Dirs.Bin must both be absolute or both be relative to form an SDK symlink target")
+	}
+	binary := j.sdkBinaryPath(asset)
+	if binRooted {
+		return binary, nil
+	}
+	target, err := filepath.Rel(j.dirs.Bin, binary)
+	if err != nil {
+		return "", fmt.Errorf("form SDK symlink target relative to Dirs.Bin: %w", err)
+	}
+	return target, nil
+}
+
+// validateSDKLayout rejects SDK destinations that would overlap other managed
+// locations or collide with the configured bin symlink destination.
+func (j *Jig) validateSDKLayout(asset manifest.Asset) error {
+	if asset.ArchiveFormat != manifest.FormatSDK {
+		return nil
+	}
+	dest := filepath.Clean(j.SDKPath(asset))
+	base := filepath.Clean(j.dirs.Base)
+	if dest == base {
+		return fmt.Errorf("FormatSDK install directory %q overlaps Dirs.Base", dest)
+	}
+	for name, dir := range map[string]string{
+		"Dirs.Bin":   j.dirs.Bin,
+		"Dirs.Cache": j.dirs.Cache,
+	} {
+		if dir = filepath.Clean(dir); pathsOverlap(dest, dir) {
+			return fmt.Errorf("FormatSDK install directory %q overlaps %s %q", dest, name, dir)
+		}
+	}
+	if j.recordPath != "" {
+		record := filepath.Clean(j.recordPath)
+		if pathsOverlap(dest, record) {
+			return fmt.Errorf("FormatSDK install directory %q overlaps install record %q", dest, record)
+		}
+	}
+	if asset.SymlinkBin {
+		binary := filepath.Clean(j.sdkBinaryPath(asset))
+		binLink := filepath.Clean(filepath.Join(j.dirs.Bin, asset.BinaryName))
+		if binary == binLink {
+			return fmt.Errorf("FormatSDK executable %q overlaps bin symlink %q", binary, binLink)
+		}
+	}
+	return nil
 }
 
 // Validate checks the manifest and, for every extra that applies to this
@@ -243,6 +346,18 @@ func (j *Jig) Validate(m *manifest.Manifest) error {
 		return err
 	}
 	var errs []error
+	for name, tool := range m.Tools {
+		if asset, ok := tool.Asset(j.platform.Key()); ok && asset.ArchiveFormat == manifest.FormatSDK {
+			if err := j.validateSDKLayout(asset); err != nil {
+				errs = append(errs, fmt.Errorf("tool %q: %w", name, err))
+			}
+			if asset.SymlinkBin {
+				if _, err := j.sdkSymlinkTarget(asset); err != nil {
+					errs = append(errs, fmt.Errorf("tool %q: %w", name, err))
+				}
+			}
+		}
+	}
 	for _, e := range m.Extras {
 		h, ok := j.handlers[Kind(e.Kind)]
 		if !ok {
