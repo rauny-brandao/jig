@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rauny-brandao/jig"
 )
@@ -33,8 +34,10 @@ type node struct {
 }
 
 var (
-	_ jig.FS        = (*FS)(nil)
-	_ jig.Symlinker = (*FS)(nil)
+	_ jig.FS          = (*FS)(nil)
+	_ jig.Symlinker   = (*FS)(nil)
+	_ jig.DirReader   = (*FS)(nil)
+	_ jig.FileRemover = (*FS)(nil)
 )
 
 // NewFS returns an empty filesystem.
@@ -122,6 +125,74 @@ func (f *FS) Files(root string) []string {
 	slices.Sort(files)
 	return files
 }
+
+// ReadDir implements jig.DirReader. It follows symbolic links in name and
+// returns direct children sorted by name.
+func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name = filepath.Clean(name)
+	resolved, n, err := f.resolve(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
+	}
+	if n == nil {
+		if !isRoot(resolved) {
+			return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+		}
+	} else if !n.dir {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: errNotADir}
+	}
+
+	entries := []fs.DirEntry{}
+	for path, child := range f.nodes {
+		if path != resolved && filepath.Dir(path) == resolved {
+			var mode fs.FileMode
+			var size int64
+			if child.dir {
+				mode = fs.ModeDir | child.mode.Perm()
+			} else if child.symlink {
+				mode = fs.ModeSymlink | child.mode.Perm()
+				size = int64(len(child.target))
+			} else {
+				mode = child.mode.Perm()
+				size = int64(len(child.data))
+			}
+			entries = append(entries, dirEntry{
+				name:  filepath.Base(path),
+				mode:  mode,
+				size:  size,
+				isDir: child.dir && !child.symlink,
+			})
+		}
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
+}
+
+type dirEntry struct {
+	name  string
+	mode  fs.FileMode
+	size  int64
+	isDir bool
+}
+
+func (e dirEntry) Name() string               { return e.name }
+func (e dirEntry) IsDir() bool                { return e.isDir }
+func (e dirEntry) Type() fs.FileMode          { return e.mode.Type() }
+func (e dirEntry) String() string             { return e.name }
+func (e dirEntry) Info() (fs.FileInfo, error) { return dirFileInfo{dirEntry: e}, nil }
+
+type dirFileInfo struct {
+	dirEntry
+}
+
+func (i dirFileInfo) Name() string       { return i.name }
+func (i dirFileInfo) Size() int64        { return i.size }
+func (i dirFileInfo) Mode() fs.FileMode  { return i.mode }
+func (i dirFileInfo) ModTime() time.Time { return time.Time{} }
+func (i dirFileInfo) IsDir() bool        { return i.dirEntry.IsDir() }
+func (i dirFileInfo) Sys() any           { return nil }
 
 // ReadFile implements jig.FS and follows symbolic links, including relative
 // targets, while resolving a broken target as not existing.
@@ -226,6 +297,37 @@ func (f *FS) Exists(path string) bool {
 		return ok
 	}
 	return isRoot(resolved)
+}
+
+// RemoveFile removes a single regular file or symlink without following a
+// final symlink. It does not remove directories recursively.
+func (f *FS) RemoveFile(path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path = filepath.Clean(path)
+	if n, ok := f.nodes[path]; ok {
+		if n.dir {
+			return &fs.PathError{Op: "remove", Path: path, Err: errIsDir}
+		}
+		delete(f.nodes, path)
+		return nil
+	}
+
+	resolved, err := f.resolveFinalParent(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrNotExist}
+		}
+		return &fs.PathError{Op: "remove", Path: path, Err: err}
+	}
+	if n, ok := f.nodes[resolved]; ok {
+		if n.dir {
+			return &fs.PathError{Op: "remove", Path: path, Err: errIsDir}
+		}
+		delete(f.nodes, resolved)
+		return nil
+	}
+	return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrNotExist}
 }
 
 // Remove implements jig.FS. A symlink at the final path is removed itself,
@@ -333,10 +435,10 @@ func (f *FS) Chmod(name string, mode fs.FileMode) error {
 		if err != nil || target == nil {
 			return &fs.PathError{Op: "chmod", Path: name, Err: fs.ErrNotExist}
 		}
-		target.mode = mode.Perm()
+		target.mode = target.mode.Type() | mode.Perm()
 		return nil
 	}
-	n.mode = mode.Perm()
+	n.mode = n.mode.Type() | mode.Perm()
 	return nil
 }
 

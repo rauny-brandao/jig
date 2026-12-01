@@ -13,6 +13,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/rauny-brandao/jig/fetch"
 	"github.com/rauny-brandao/jig/internal/check"
@@ -290,6 +292,92 @@ func (j *Jig) removeIfExists(path string) error {
 	return j.deps.FS.Remove(path)
 }
 
+var oldBackupSequence atomic.Uint64
+
+// uniqueOldBackupPath finds a distinct, unused Windows backup sibling for dest.
+// The timestamp and monotonic sequence make candidates stable and unique.
+func (j *Jig) uniqueOldBackupPath(dest string) (string, error) {
+	const attempts = 1000
+	base := dest + ".jig-old."
+	stamp := time.Now().UnixNano()
+	for range attempts {
+		sequence := oldBackupSequence.Add(1)
+		candidate := fmt.Sprintf("%s%d-%d", base, stamp, sequence)
+		if !j.deps.FS.Exists(candidate) {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("find unused backup path for %s", dest)
+}
+
+// isStaleBackupName reports whether name has the strict Windows backup shape:
+// a non-empty prefix followed by .jig-old. and a <digits>-<digits> suffix.
+func isStaleBackupName(name string) bool {
+	marker := ".jig-old."
+	index := strings.LastIndex(name, marker)
+	if index <= 0 {
+		return false
+	}
+	prefix, suffix := name[:index], name[index+len(marker):]
+	if prefix == "" || suffix == "" {
+		return false
+	}
+	left, right, found := strings.Cut(suffix, "-")
+	if !found || left == "" || right == "" || strings.Contains(right, "-") {
+		return false
+	}
+	for _, s := range []string{left, right} {
+		for i := range len(s) {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// sweepStaleBinaries best-effort removes unlocked, regular stale Windows backup
+// binaries from Dirs.Bin. It does not follow symlinks or remove directories.
+func (j *Jig) sweepStaleBinaries(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if j.platform.OS != "windows" {
+		return
+	}
+	reader, ok := j.deps.FS.(DirReader)
+	if !ok {
+		return
+	}
+	entries, err := reader.ReadDir(j.dirs.Bin)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if !isStaleBackupName(name) {
+			continue
+		}
+		j.tryRemoveFile(filepath.Join(j.dirs.Bin, name))
+	}
+}
+
+// tryRemoveFile removes a single file without recursive RemoveAll retries when
+// the filesystem supports the optional FileRemover interface.
+func (j *Jig) tryRemoveFile(path string) {
+	if remover, ok := j.deps.FS.(FileRemover); ok {
+		_ = remover.RemoveFile(path)
+		return
+	}
+	_ = j.deps.FS.Remove(path)
+}
+
 // place installs the file at src as an executable at dest.
 func (j *Jig) place(ctx context.Context, src, dest string) error {
 	data, err := j.deps.FS.ReadFile(src)
@@ -298,13 +386,43 @@ func (j *Jig) place(ctx context.Context, src, dest string) error {
 	}
 	tmp := dest + ".jig-new"
 	if err := j.deps.FS.WriteFile(tmp, data, _binaryPerm); err != nil {
+		_ = j.deps.FS.Remove(tmp)
 		return fmt.Errorf("write %s: %w", tmp, err)
 	}
 	if err := j.deps.FS.Chmod(tmp, _binaryPerm); err != nil {
 		_ = j.deps.FS.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", tmp, err)
 	}
-	if err := j.deps.FS.Rename(tmp, dest); err != nil {
+
+	// On Windows, rename the current executable aside so a running process
+	// keeps its opened file while the staged replacement moves into dest.
+	// The backup is best-effort cleaned afterward and restored if the swap fails.
+	if j.platform.OS == "windows" && j.deps.FS.Exists(dest) {
+		if reader, ok := j.deps.FS.(DirReader); ok {
+			if _, err := reader.ReadDir(dest); err == nil {
+				_ = j.deps.FS.Remove(tmp)
+				return fmt.Errorf("install %s: destination is a directory", dest)
+			}
+		}
+		oldPath, err := j.uniqueOldBackupPath(dest)
+		if err != nil {
+			_ = j.deps.FS.Remove(tmp)
+			return err
+		}
+		if err := j.deps.FS.Rename(dest, oldPath); err != nil {
+			_ = j.deps.FS.Remove(tmp)
+			return fmt.Errorf("move previous %s aside: %w", dest, err)
+		}
+		if err := j.deps.FS.Rename(tmp, dest); err != nil {
+			restoreErr := j.deps.FS.Rename(oldPath, dest)
+			_ = j.deps.FS.Remove(tmp)
+			if restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore previous %s: %w", dest, restoreErr))
+			}
+			return fmt.Errorf("install %s: %w", dest, err)
+		}
+		j.tryRemoveFile(oldPath)
+	} else if err := j.deps.FS.Rename(tmp, dest); err != nil {
 		_ = j.deps.FS.Remove(tmp)
 		return fmt.Errorf("install %s: %w", dest, err)
 	}

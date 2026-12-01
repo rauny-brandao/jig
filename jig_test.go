@@ -2074,6 +2074,512 @@ func TestApplySDKSymlinkFailureWithoutPreviousLeavesNothing(t *testing.T) {
 	}
 }
 
+type windowsSwapFS struct {
+	*jigtest.FS
+	mu               sync.Mutex
+	locked           map[string]bool
+	failDirect       bool
+	failMoveAside    bool
+	failSwap         bool
+	failRestore      bool
+	failRemoveLocked bool
+	exhaustBackups   bool
+	removeCalls      int
+	removeFileCalls  int
+}
+
+func (f *windowsSwapFS) Exists(path string) bool {
+	if f.exhaustBackups && strings.Contains(filepath.Base(path), ".jig-old.") {
+		return true
+	}
+	return f.FS.Exists(path)
+}
+
+func (f *windowsSwapFS) Rename(oldpath, newpath string) error {
+	f.mu.Lock()
+	if f.locked == nil {
+		f.locked = map[string]bool{}
+	}
+	if f.failMoveAside && strings.Contains(filepath.Base(newpath), ".jig-old.") {
+		f.mu.Unlock()
+		return &fs.PathError{Op: "rename", Path: oldpath, Err: fs.ErrPermission}
+	}
+	if strings.HasSuffix(oldpath, ".jig-new") {
+		if f.failSwap {
+			f.mu.Unlock()
+			return &fs.PathError{Op: "rename", Path: oldpath, Err: fs.ErrPermission}
+		}
+		if f.failDirect && f.locked[newpath] {
+			f.mu.Unlock()
+			return &fs.PathError{Op: "rename", Path: oldpath, Err: fs.ErrPermission}
+		}
+	}
+	restoreBackup := strings.Contains(filepath.Base(oldpath), ".jig-old.") && newpath == filepath.Join(_dirs.Bin, "tool.exe")
+	if f.failRestore && restoreBackup {
+		f.mu.Unlock()
+		return &fs.PathError{Op: "rename", Path: oldpath, Err: fs.ErrPermission}
+	}
+	if f.locked[oldpath] && !restoreBackup {
+		f.mu.Unlock()
+		return &fs.PathError{Op: "rename", Path: oldpath, Err: fs.ErrPermission}
+	}
+	f.mu.Unlock()
+
+	if err := f.FS.Rename(oldpath, newpath); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if strings.Contains(filepath.Base(newpath), ".jig-old.") {
+		delete(f.locked, oldpath)
+		f.locked[newpath] = true
+	}
+	if strings.Contains(filepath.Base(oldpath), ".jig-old.") && newpath == filepath.Join(_dirs.Bin, "tool.exe") {
+		delete(f.locked, oldpath)
+		delete(f.locked, newpath)
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *windowsSwapFS) Remove(path string) error {
+	f.mu.Lock()
+	if strings.Contains(filepath.Base(path), ".jig-old.") {
+		f.removeCalls++
+	}
+	locked := f.locked[path] || f.failRemoveLocked && strings.Contains(filepath.Base(path), ".jig-old.")
+	f.mu.Unlock()
+	if locked {
+		return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrPermission}
+	}
+	return f.FS.Remove(path)
+}
+
+func (f *windowsSwapFS) RemoveFile(path string) error {
+	f.mu.Lock()
+	if strings.Contains(filepath.Base(path), ".jig-old.") {
+		f.removeFileCalls++
+	}
+	locked := f.locked[path] || f.failRemoveLocked && strings.Contains(filepath.Base(path), ".jig-old.")
+	f.mu.Unlock()
+	if locked {
+		return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrPermission}
+	}
+	return f.FS.RemoveFile(path)
+}
+
+type busyRemoveFS struct{ *windowsSwapFS }
+
+func (f busyRemoveFS) Remove(path string) error {
+	if strings.Contains(filepath.Base(path), "busy.exe.jig-old.") {
+		return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrPermission}
+	}
+	return f.FS.Remove(path)
+}
+
+func (f busyRemoveFS) RemoveFile(path string) error {
+	if strings.Contains(filepath.Base(path), "busy.exe.jig-old.") {
+		return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrPermission}
+	}
+	return f.FS.RemoveFile(path)
+}
+
+func rawWindowsTool(env *jigtest.Env, ver string) manifest.Tool {
+	body := []byte("tool " + ver)
+	url := "https://example.com/tool-" + ver + ".exe"
+	env.Fetcher.Serve(url, body)
+	asset := manifest.Asset{URL: url, ArchiveFormat: manifest.FormatBinary, BinaryName: "tool.exe", SHA256: digest(body)}
+	return manifest.Tool{
+		Version:       ver,
+		Platforms:     map[string]manifest.Asset{"windows_amd64": asset},
+		VerifyCommand: []string{"tool.exe", "--version"},
+		VerifyPattern: "tool {version}",
+	}
+}
+
+func TestWindowsReplaceRunningBinaryWithRenameAside(t *testing.T) {
+	env := jigtest.NewEnv()
+	dest := filepath.Join(_dirs.Bin, "tool.exe")
+	env.FS.Seed(dest, []byte("tool 1"), 0o755)
+	env.Runner.Stub(jig.CommandResult{Stdout: "tool 1"}, dest, "--version")
+
+	fsys := &windowsSwapFS{FS: env.FS, failDirect: true, failRemoveLocked: true, locked: map[string]bool{}}
+	deps := env.Deps()
+	deps.FS = fsys
+	j, err := jig.New(deps, _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if err != nil || results.Err() != nil {
+		t.Fatalf("Apply() v2 = %v, %v", err, results.Err())
+	}
+	assertBinary(t, env, dest, "tool 2")
+	if env.FS.Exists(dest + ".jig-new") {
+		t.Error(".jig-new remains after v2 install")
+	}
+
+	var oldPaths []string
+	entries, err := env.FS.ReadDir(_dirs.Bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".jig-old.") {
+			oldPaths = append(oldPaths, filepath.Join(_dirs.Bin, entry.Name()))
+		}
+	}
+	if len(oldPaths) != 1 {
+		t.Fatalf("v2 old backups = %v, want 1 locked backup", oldPaths)
+	}
+	assertBinary(t, env, oldPaths[0], "tool 1")
+
+	// Install a third version; the first backup remains locked and a fresh sibling is required.
+	env.Runner.Stub(jig.CommandResult{Stdout: "tool 2"}, dest, "--version")
+	m = manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "3")})
+	statuses, err = j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err = j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if err != nil || results.Err() != nil {
+		t.Fatalf("Apply() v3 = %v, %v", err, results.Err())
+	}
+	assertBinary(t, env, dest, "tool 3")
+	entries, err = env.FS.ReadDir(_dirs.Bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backups []string
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".jig-old.") {
+			backups = append(backups, filepath.Join(_dirs.Bin, entry.Name()))
+		}
+	}
+	if len(backups) != 2 {
+		t.Fatalf("v3 old backups = %v, want 2 distinct backups", backups)
+	}
+	for _, backup := range backups {
+		if backup == oldPaths[0] {
+			continue
+		}
+		assertBinary(t, env, backup, "tool 2")
+	}
+}
+
+func TestWindowsRollbackAndMoveAsideFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		failSwap bool
+		failMove bool
+		want     string
+	}{
+		{name: "swap rollback", failSwap: true, want: "install " + filepath.Join(_dirs.Bin, "tool.exe")},
+		{name: "move aside failure", failMove: true, want: "move previous"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			dest := filepath.Join(_dirs.Bin, "tool.exe")
+			env.FS.Seed(dest, []byte("tool old"), 0o755)
+			env.Runner.Stub(jig.CommandResult{Stdout: "tool 1"}, dest, "--version")
+			fsys := &windowsSwapFS{FS: env.FS, failSwap: tt.failSwap, failMoveAside: tt.failMove, locked: map[string]bool{}}
+			deps := env.Deps()
+			deps.FS = fsys
+			j, err := jig.New(deps, _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+			statuses, err := j.Status(t.Context(), m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+			if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, tt.want) {
+				t.Fatalf("Apply() = %v, want %q", errText, tt.want)
+			}
+			if tt.failSwap && !errors.Is(results.Err(), fs.ErrPermission) {
+				t.Fatalf("Apply results error = %v, want fs.ErrPermission", results.Err())
+			}
+			assertBinary(t, env, dest, "tool old")
+			if env.FS.Exists(dest + ".jig-new") {
+				t.Error(".jig-new remains after failure")
+			}
+			entries, err := env.FS.ReadDir(_dirs.Bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.Contains(entry.Name(), ".jig-old.") {
+					t.Errorf("old backup remains after failure: %s", entry.Name())
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsUnlockedHappyPathAndDirectoryRejected(t *testing.T) {
+	t.Run("unlocked replacement", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		dest := filepath.Join(_dirs.Bin, "tool.exe")
+		env.FS.Seed(dest, []byte("tool 1"), 0o755)
+		j, err := jig.New(env.Deps(), _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "tool 1"}, dest, "--version")
+		m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+		if err != nil || results.Err() != nil {
+			t.Fatalf("Apply() = %v, %v", err, results.Err())
+		}
+		assertBinary(t, env, dest, "tool 2")
+		entries, err := env.FS.ReadDir(_dirs.Bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.Contains(entry.Name(), ".jig-old.") {
+				t.Errorf("old backup remains: %s", entry.Name())
+			}
+		}
+	})
+
+	t.Run("destination is directory", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		dest := filepath.Join(_dirs.Bin, "tool.exe")
+		if err := env.FS.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		j, err := jig.New(env.Deps(), _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+		if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, "destination is a directory") {
+			t.Fatalf("Apply() = %v, want destination-is-directory", errText)
+		}
+		if !env.FS.IsDir(dest) {
+			t.Error("destination directory was modified")
+		}
+		if env.FS.Exists(dest + ".jig-new") {
+			t.Error(".jig-new remains after destination rejection")
+		}
+	})
+}
+
+func TestWindowsRestoreAndBackupExhaustionFailures(t *testing.T) {
+	t.Run("restore failure joined", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		dest := filepath.Join(_dirs.Bin, "tool.exe")
+		env.FS.Seed(dest, []byte("tool old"), 0o755)
+		fsys := &windowsSwapFS{FS: env.FS, failSwap: true, failRestore: true, locked: map[string]bool{}}
+		deps := env.Deps()
+		deps.FS = fsys
+		j, err := jig.New(deps, _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+		text := fmt.Sprint(err, results.Err())
+		if !strings.Contains(text, "restore previous") || !strings.Contains(text, "install ") {
+			t.Fatalf("Apply() = %v, want joined swap and restore errors", text)
+		}
+		if env.FS.Exists(dest + ".jig-new") {
+			t.Error(".jig-new remains after restore failure")
+		}
+	})
+
+	t.Run("backup exhaustion", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		dest := filepath.Join(_dirs.Bin, "tool.exe")
+		env.FS.Seed(dest, []byte("tool old"), 0o755)
+		fsys := &windowsSwapFS{FS: env.FS, exhaustBackups: true, locked: map[string]bool{}}
+		deps := env.Deps()
+		deps.FS = fsys
+		j, err := jig.New(deps, _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+		if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, "find unused backup path") {
+			t.Fatalf("Apply() = %v, want backup exhaustion", errText)
+		}
+		assertBinary(t, env, dest, "tool old")
+		if env.FS.Exists(dest + ".jig-new") {
+			t.Error(".jig-new remains after backup exhaustion")
+		}
+	})
+}
+
+func TestWindowsFileRemoverPreference(t *testing.T) {
+	env := jigtest.NewEnv()
+	dest := filepath.Join(_dirs.Bin, "tool.exe")
+	env.FS.Seed(dest, []byte("tool old"), 0o755)
+	env.FS.Seed(filepath.Join(_dirs.Bin, "stale.exe.jig-old.1-1"), []byte("stale"), 0o755)
+	fsys := &windowsSwapFS{FS: env.FS, locked: map[string]bool{}}
+	deps := env.Deps()
+	deps.FS = fsys
+	j, err := jig.New(deps, _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifestOf(map[string]manifest.Tool{"tool": rawWindowsTool(env, "2")})
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if err != nil || results.Err() != nil {
+		t.Fatalf("Apply() = %v, %v", err, results.Err())
+	}
+	fsys.mu.Lock()
+	removeCalls, removeFileCalls := fsys.removeCalls, fsys.removeFileCalls
+	fsys.mu.Unlock()
+	if removeCalls != 0 || removeFileCalls == 0 {
+		t.Fatalf("Remove/RemoveFile calls = %d/%d, want 0/>0", removeCalls, removeFileCalls)
+	}
+}
+
+func TestWindowsSweepStrictNamesSymlinksAndCanceledContext(t *testing.T) {
+	env := jigtest.NewEnv()
+	stale := filepath.Join(_dirs.Bin, "tool.exe.jig-old.1-1")
+	note := filepath.Join(_dirs.Bin, "tool.exe.jig-old.notes")
+	symlink := filepath.Join(_dirs.Bin, "tool.exe.jig-old.2-2")
+	env.FS.Seed(stale, []byte("stale"), 0o755)
+	env.FS.Seed(note, []byte("note"), 0o755)
+	env.FS.Seed(filepath.Join(_dirs.Bin, "target"), []byte("target"), 0o755)
+	if err := env.FS.Symlink("target", symlink); err != nil {
+		t.Fatal(err)
+	}
+
+	j, err := jig.New(env.Deps(), _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "other", Kind: jig.KindTool}}}
+	_, _ = j.Apply(ctx, plan, nil)
+	if !env.FS.Exists(stale) || !env.FS.Exists(note) || !env.FS.Exists(symlink) {
+		t.Error("canceled Apply modified stale entries")
+	}
+
+	ctx = t.Context()
+	_, _ = j.Apply(ctx, plan, nil)
+	if env.FS.Exists(stale) {
+		t.Error("regular stale backup was not removed")
+	}
+	if !env.FS.Exists(note) {
+		t.Error("non-matching .jig-old.notes was removed")
+	}
+	if !env.FS.Exists(symlink) {
+		t.Error("symlink backup was removed")
+	}
+}
+
+func TestWindowsStaleBackupSweep(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		platform manifest.Platform
+		wantGone bool
+	}{
+		{name: "windows", platform: manifest.Platform{OS: "windows", Arch: "amd64"}, wantGone: true},
+		{name: "linux", platform: _linux, wantGone: false},
+		{name: "darwin", platform: _darwin, wantGone: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			stale := filepath.Join(_dirs.Bin, "tool.exe.jig-old.1-1")
+			busy := filepath.Join(_dirs.Bin, "busy.exe.jig-old.2-2")
+			other := filepath.Join(_dirs.Bin, "other.exe")
+			dir := filepath.Join(_dirs.Bin, "dir.jig-old.3-3")
+			env.FS.Seed(stale, []byte("stale"), 0o755)
+			env.FS.Seed(busy, []byte("busy"), 0o755)
+			env.FS.Seed(other, []byte("other"), 0o755)
+			if err := env.FS.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			fsys := &windowsSwapFS{FS: env.FS, locked: map[string]bool{}}
+			locked := &busyRemoveFS{windowsSwapFS: fsys}
+			deps := env.Deps()
+			deps.FS = locked
+			j, err := jig.New(deps, _dirs, tt.platform)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tool := archiveTool(env, "gh", "2.1.0")
+			tool.Platforms[tt.platform.Key()] = tool.Platforms["linux_amd64"]
+			m := manifestOf(map[string]manifest.Tool{"gh": tool})
+			statuses, err := j.Status(t.Context(), m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := j.Plan(statuses, jig.PlanOptions{})
+			results, err := j.Apply(t.Context(), plan, nil)
+			if err != nil || results.Err() != nil {
+				t.Fatalf("Apply() = %v, %v", err, results.Err())
+			}
+			if env.FS.Exists(stale) == tt.wantGone {
+				t.Errorf("stale exists = %v, wantGone = %v", env.FS.Exists(stale), tt.wantGone)
+			}
+			if tt.platform.OS == "windows" {
+				if !env.FS.Exists(busy) {
+					t.Error("locked backup was removed")
+				}
+				if !env.FS.Exists(other) {
+					t.Error("normal file was removed")
+				}
+				if !env.FS.IsDir(dir) {
+					t.Error("old-pattern directory was removed")
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsSweepDegradesWithoutDirReader(t *testing.T) {
+	env := jigtest.NewEnv()
+	stale := filepath.Join(_dirs.Bin, "tool.exe.jig-old.1-1")
+	env.FS.Seed(stale, []byte("stale"), 0o755)
+	deps := env.Deps()
+	deps.FS = noSymlinkerFS{FS: deps.FS}
+	j, err := jig.New(deps, _dirs, manifest.Platform{OS: "windows", Arch: "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "other", Kind: jig.KindTool}}}
+	_, _ = j.Apply(t.Context(), plan, nil)
+	if !env.FS.Exists(stale) {
+		t.Error("sweep removed stale backup without DirReader")
+	}
+}
+
 func TestApplyWorksWithAStrictRemove(t *testing.T) {
 	env := jigtest.NewEnv()
 	deps := env.Deps()

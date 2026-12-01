@@ -78,8 +78,14 @@ func (rs Results) Err() error {
 // never called concurrently. With WithRecord, Apply then updates the install
 // record. The error is non-nil only when ctx ends before the plan finishes or
 // the record could not be updated (wrapping ErrRecordUpdate); the results are
-// complete either way.
+// complete either way. On Windows, Apply sweeps stale *.jig-old.* backup
+// binaries from Dirs.Bin before starting actions. Concurrent Apply calls
+// sharing the same Dirs are not supported.
 func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Results, error) {
+	if len(plan.Actions) > 0 {
+		j.sweepStaleBinaries(ctx)
+	}
+
 	var emitMu sync.Mutex
 	emit := func(e Event) {
 		if onEvent == nil {

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/rauny-brandao/jig"
@@ -223,6 +224,149 @@ func TestFSRemoveIsRecursiveAndToleratesMissingPaths(t *testing.T) {
 	}
 	if err := fsys.Remove(p("/missing")); err != nil {
 		t.Errorf("Remove(missing) = %v", err)
+	}
+}
+
+func TestFSReadDirSortedFilesDirsAndSymlinks(t *testing.T) {
+	fsys := jigtest.NewFS()
+	if err := fsys.MkdirAll(p("/dir/sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fsys.Seed(p("/dir/z.txt"), []byte("z"), 0o644)
+	fsys.Seed(p("/dir/a.txt"), []byte("a"), 0o644)
+	if err := fsys.Symlink(p("a.txt"), p("/dir/link")); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := fsys.ReadDir(p("/dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+		if _, err := entry.Info(); err != nil {
+			t.Errorf("Info(%s) = %v", entry.Name(), err)
+		}
+	}
+	if want := []string{"a.txt", "link", "sub", "z.txt"}; !slices.Equal(names, want) {
+		t.Errorf("ReadDir names = %v, want %v", names, want)
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "sub":
+			if !entry.IsDir() {
+				t.Error("sub not reported as directory")
+			}
+		case "link":
+			if entry.IsDir() || entry.Type()&fs.ModeSymlink == 0 {
+				t.Errorf("link Type/IsDir = %v/%v", entry.Type(), entry.IsDir())
+			}
+		}
+	}
+}
+
+func TestFSReadDirMissingAndFileErrors(t *testing.T) {
+	fsys := jigtest.NewFS()
+	if _, err := fsys.ReadDir(p("/missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing ReadDir = %v, want ErrNotExist", err)
+	}
+	fsys.Seed(p("/file"), []byte("x"), 0o644)
+	if _, err := fsys.ReadDir(p("/file")); err == nil {
+		t.Error("file ReadDir succeeded, want not a directory")
+	}
+}
+
+func TestFSReadDirRootEmptySymlinkChmodAndRemoveFile(t *testing.T) {
+	fsys := jigtest.NewFS()
+	for _, root := range []string{p("/"), filepath.VolumeName(p("/")) + string(filepath.Separator)} {
+		entries, err := fsys.ReadDir(root)
+		if err != nil {
+			t.Fatalf("ReadDir(%q) = %v", root, err)
+		}
+		if entries == nil || len(entries) != 0 {
+			t.Fatalf("ReadDir(%q) = %#v, want non-nil empty", root, entries)
+		}
+	}
+
+	if err := fsys.MkdirAll(p("/empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fsys.ReadDir(p("/empty"))
+	if err != nil || entries == nil || len(entries) != 0 {
+		t.Fatalf("ReadDir(empty) = %#v, %v", entries, err)
+	}
+
+	fsys.Seed(p("/target"), []byte("target"), 0o644)
+	if err := fsys.Symlink(p("target"), p("/name")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := fsys.ReadFile(p("/name")); err != nil || string(data) != "target" {
+		t.Fatalf("ReadFile(symlink name) = %q, %v", data, err)
+	}
+	entries, err = fsys.ReadDir(p("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range entries {
+		if entry.Name() == "name" {
+			found = true
+			if entry.IsDir() || entry.Type()&fs.ModeSymlink == 0 {
+				t.Errorf("symlink entry Type/IsDir = %v/%v", entry.Type(), entry.IsDir())
+			}
+		}
+	}
+	if !found {
+		t.Error("root ReadDir did not include symlink")
+	}
+
+	if err := fsys.Chmod(p("/empty"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = fsys.ReadDir(p("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == "empty" {
+			info, err := entry.Info()
+			if err != nil || info.Mode()&fs.ModeDir == 0 {
+				t.Fatalf("directory mode = %v, %v; want ModeDir", info.Mode(), err)
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = fsys.Chmod(p("/empty"), 0o700) })
+	entries, _ = fsys.ReadDir(p("/"))
+	for _, entry := range entries {
+		if entry.Name() == "empty" {
+			wg.Go(func() { _, _ = entry.Info() })
+		}
+	}
+	wg.Wait()
+
+	file := p("/remove-file")
+	fsys.Seed(file, []byte("x"), 0o755)
+	if err := fsys.RemoveFile(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.RemoveFile(p("/missing-remove")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("RemoveFile(missing) = %v, want ErrNotExist", err)
+	}
+	if err := fsys.RemoveFile(p("/empty")); err == nil {
+		t.Error("RemoveFile(directory) succeeded")
+	}
+	link := p("/remove-link")
+	if err := fsys.Symlink(p("target"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.RemoveFile(link); err != nil {
+		t.Fatal(err)
+	}
+	if !fsys.Exists(p("/target")) {
+		t.Error("RemoveFile removed symlink target")
 	}
 }
 

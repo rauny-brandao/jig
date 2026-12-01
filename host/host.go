@@ -47,6 +47,13 @@ var _ jig.FS = FS{}
 
 var _ jig.Symlinker = FS{}
 
+var _ jig.DirReader = FS{}
+
+var _ jig.FileRemover = FS{}
+
+// ReadDir reads the named directory, sorted by filename.
+func (FS) ReadDir(name string) ([]fs.DirEntry, error) { return os.ReadDir(name) }
+
 // ReadFile reads the named file.
 func (FS) ReadFile(name string) ([]byte, error) { return os.ReadFile(name) }
 
@@ -70,6 +77,9 @@ func (FS) Exists(path string) bool {
 // removed itself rather than its target. See RemoveAll for how it handles
 // files in use on Windows.
 func (FS) Remove(path string) error { return RemoveAll(path) }
+
+// RemoveFile removes a single file or symbolic link in one attempt.
+func (FS) RemoveFile(path string) error { return os.Remove(path) }
 
 // Rename moves oldpath to newpath, replacing an existing file. It operates
 // on symlinks themselves without following a final symlink. See Rename for
