@@ -18,6 +18,7 @@
 // order.
 //
 // WithRecord keeps a record of the items jig manages, which Apply updates.
-// PlanRemoveRecorded uses it to remove items the manifest no longer declares,
-// or everything, without asking the tools that own them.
+// Record and StatusRecorded read it; PlanRemoveRecorded uses it to remove
+// items the manifest no longer declares, or everything, without asking the
+// tools that own them.
 package jig

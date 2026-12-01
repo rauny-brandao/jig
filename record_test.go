@@ -5,10 +5,13 @@
 package jig_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -466,8 +469,8 @@ func TestApplyReportsARecordThatCannotBeWritten(t *testing.T) {
 	m := extrasManifest(env)
 
 	results, err := j.Apply(t.Context(), j.Plan(mustStatus(t, j, m), jig.PlanOptions{}), nil)
-	if err == nil || !strings.Contains(err.Error(), "update record") {
-		t.Errorf("Apply() error = %v, want an update record error", err)
+	if err == nil || !errors.Is(err, jig.ErrRecordUpdate) {
+		t.Errorf("Apply() error = %v, want ErrRecordUpdate", err)
 	}
 	if results.Err() != nil || len(results) != 5 {
 		t.Errorf("results = %+v, want five successful installs", results)
@@ -495,6 +498,9 @@ func TestApplyReplacesAnUnreadableRecord(t *testing.T) {
 	stubInstalled(env, filepath.Join(_dirs.Bin, "fnm"), "fnm", "1.0.0")
 
 	_, err := j.Apply(t.Context(), j.Plan(mustStatus(t, j, m), jig.PlanOptions{Select: jig.Named("fnm", "gh")}), nil)
+	if !errors.Is(err, jig.ErrRecordUpdate) {
+		t.Errorf("Apply() error = %v, want ErrRecordUpdate", err)
+	}
 	if err == nil || !strings.Contains(err.Error(), "replaced unreadable record") {
 		t.Errorf("Apply() error = %v, want the record reported as replaced", err)
 	}
@@ -506,6 +512,419 @@ func TestApplyReplacesAnUnreadableRecord(t *testing.T) {
 	}
 	if got := recordedNames(t, j); !slices.Equal(got, []string{"fnm", "gh"}) {
 		t.Errorf("recorded after empty Apply = %v, want fnm and gh", got)
+	}
+}
+
+func TestStatusRecordedDoesNotProbe(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m := extrasManifest(env)
+	entries := []jig.RecordEntry{
+		{Name: "fnm", Kind: jig.KindTool, Version: "1.0.0", Asset: m.Tools["fnm"].Platforms["linux_amd64"]},
+		{Name: "gh", Kind: jig.KindTool, Version: "v2.0.0", Asset: m.Tools["gh"].Platforms["linux_amd64"]},
+		{Name: "node", Kind: "runtime", Version: ""},
+		{Name: "typescript", Kind: "npm", Version: "v5.0.0"},
+		{Name: "stack", Kind: "ext", Version: ""},
+	}
+	if err := jigtest.SeedRecord(env.FS, _recordPath, entries); err != nil {
+		t.Fatal(err)
+	}
+
+	statuses, err := j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := stateOf(statuses)
+	want := map[string]string{
+		"fnm": "ok 1.0.0", "gh": "ok v2.0.0",
+		"node": "ok", "typescript": "ok v5.0.0", "stack": "ok",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("states = %v, want %v", got, want)
+	}
+	if calls := env.Runner.Calls(); len(calls) != 0 {
+		t.Errorf("StatusRecorded runner calls = %v, want none", calls)
+	}
+	for _, calls := range []struct {
+		name  string
+		calls []string
+	}{
+		{"npm", f.npm.Calls()}, {"runtime", f.runtime.Calls()}, {"ext", f.ext.Calls()},
+	} {
+		if len(calls.calls) != 0 {
+			t.Errorf("%s Detect calls = %v, want none", calls.name, calls.calls)
+		}
+	}
+
+	plan := j.Plan(statuses, jig.PlanOptions{Downgrade: jig.OfKind("npm")})
+	if !plan.Empty() {
+		t.Errorf("plan = %v, want empty", actionNames(plan))
+	}
+	remove, err := j.PlanRemoveRecorded(&manifest.Manifest{Tools: map[string]manifest.Tool{}}, jig.RemoveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if remove.Empty() {
+		t.Error("PlanRemoveRecorded plan is empty, want removed entries")
+	}
+}
+
+func TestStatusRecordedStatesAndErrors(t *testing.T) {
+	t.Run("nil manifest", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux)
+		if _, err := j.StatusRecorded(nil); err == nil {
+			t.Fatal("StatusRecorded(nil) succeeded")
+		}
+	})
+
+	t.Run("no record", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux)
+		if _, err := j.StatusRecorded(&manifest.Manifest{}); !errors.Is(err, jig.ErrNoRecord) {
+			t.Errorf("StatusRecorded() error = %v, want ErrNoRecord", err)
+		}
+	})
+
+	t.Run("record file missing", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		if _, err := j.StatusRecorded(&manifest.Manifest{}); !errors.Is(err, jig.ErrNoRecord) {
+			t.Errorf("StatusRecorded() error = %v, want ErrNoRecord", err)
+		}
+	})
+
+	t.Run("unreadable record", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		env.FS.Seed(_recordPath, []byte("{"), 0o644)
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		if _, err := j.StatusRecorded(&manifest.Manifest{}); err == nil || errors.Is(err, jig.ErrNoRecord) {
+			t.Errorf("StatusRecorded() error = %v, want unreadable record", err)
+		}
+	})
+}
+
+func TestStatusRecordedToolAndExtraStates(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m := &manifest.Manifest{
+		Tools: map[string]manifest.Tool{
+			"match":   archiveTool(env, "match", "1.2.3"),
+			"older":   archiveTool(env, "older", "2.0.0"),
+			"newer":   archiveTool(env, "newer", "1.0.0"),
+			"text":    archiveTool(env, "text", "stable"),
+			"missing": archiveTool(env, "missing", "1.0.0"),
+			"windows": {Platforms: map[string]manifest.Asset{"darwin_arm64": {BinaryName: "windows"}}},
+		},
+		Extras: []manifest.Extra{
+			{Kind: "runtime", Name: "unsupported-tool", Requires: []string{"windows"}},
+			{Kind: "runtime", Name: "missing-tool", Requires: []string{"missing"}},
+			{Kind: "runtime", Name: "extra-missing"},
+			{Kind: "npm", Name: "unpinned", Params: map[string]string{}},
+			{Kind: "npm", Name: "now-pinned", Params: map[string]string{"version": "2.0.0"}},
+			{Kind: "npm", Name: "kind-mismatch"},
+			{Kind: "ext", Name: "unsupported-extra", Platforms: []string{"windows"}},
+		},
+	}
+	entries := []jig.RecordEntry{
+		{Name: "match", Kind: jig.KindTool, Version: "v1.2.3"},
+		{Name: "older", Kind: jig.KindTool, Version: "1.0.0"},
+		{Name: "newer", Kind: jig.KindTool, Version: "2.0.0"},
+		{Name: "text", Kind: jig.KindTool, Version: "beta"},
+		{Name: "windows", Kind: jig.KindTool, Version: "1.0.0"},
+		{Name: "unpinned", Kind: "npm", Version: ""},
+		{Name: "now-pinned", Kind: "npm", Version: ""},
+		{Name: "kind-mismatch", Kind: "runtime", Version: "1.0.0"},
+	}
+	if err := jigtest.SeedRecord(env.FS, _recordPath, entries); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 13 {
+		t.Errorf("StatusRecorded() returned %d statuses, want 13", len(statuses))
+	}
+	want := map[string]jig.State{
+		"match": jig.StateOK, "older": jig.StateOutdated, "newer": jig.StateNewer,
+		"text": jig.StateOutdated, "missing": jig.StateMissing, "windows": jig.StateUnsupported,
+		"unsupported-tool": jig.StateUnsupported, "missing-tool": jig.StateMissing,
+		"extra-missing": jig.StateMissing, "unpinned": jig.StateOK,
+		"now-pinned": jig.StateOutdated, "kind-mismatch": jig.StateMissing,
+		"unsupported-extra": jig.StateUnsupported,
+	}
+	for _, s := range statuses {
+		if s.State != want[s.Name] {
+			t.Errorf("%s state = %s, want %s", s.Name, s.State, want[s.Name])
+		}
+	}
+	if len(env.Runner.Calls()) != 0 {
+		t.Errorf("Runner calls = %v, want none", env.Runner.Calls())
+	}
+	for _, h := range []*fakeHandler{f.npm, f.runtime, f.ext} {
+		if calls := h.Calls(); len(calls) != 0 {
+			t.Errorf("handler calls = %v, want none", calls)
+		}
+	}
+}
+
+func TestApplyRecordUpdateErrorKinds(t *testing.T) {
+	t.Run("context canceled only", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := j.Apply(ctx, jig.Plan{}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Apply() error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, jig.ErrRecordUpdate) {
+			t.Errorf("Apply() error = %v, must not be ErrRecordUpdate", err)
+		}
+	})
+}
+
+func TestStatusRecordedPreservesRecordOnEmptyAndFailedUpgrade(t *testing.T) {
+	t.Run("empty plan changed binary name", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		oldAsset := manifest.Asset{URL: "https://example.com/tool.zip", ArchiveFormat: manifest.FormatZip, BinaryName: "old-name", SHA256: digest([]byte("tool"))}
+		m := &manifest.Manifest{Tools: map[string]manifest.Tool{"tool": {
+			Version: "1.0.0",
+			Platforms: map[string]manifest.Asset{"linux_amd64": {
+				URL: oldAsset.URL, ArchiveFormat: oldAsset.ArchiveFormat, BinaryName: "new-name", SHA256: oldAsset.SHA256,
+			}},
+		}}}
+		entry := jig.RecordEntry{Name: "tool", Kind: jig.KindTool, Version: "1.0.0", Asset: oldAsset}
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := env.FS.ReadFile(_recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statuses, err := j.StatusRecorded(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		if !plan.Empty() {
+			t.Fatalf("empty plan = %+v, want no actions", plan.Actions)
+		}
+		if _, err := j.Apply(t.Context(), plan, nil); err != nil {
+			t.Fatal(err)
+		}
+		after, err := env.FS.ReadFile(_recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("record changed on empty plan:\nbefore %s\nafter  %s", before, after)
+		}
+	})
+
+	t.Run("failed SDK upgrade", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		oldAsset := manifest.Asset{URL: "https://example.com/sdk-1.0.0.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "sdk", SDKDir: "sdk-old", InstallDir: "sdk", SHA256: digest([]byte("old"))}
+		entry := jig.RecordEntry{Name: "sdk", Kind: jig.KindTool, Version: "1.0.0", Asset: oldAsset}
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := env.FS.ReadFile(_recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newAsset := oldAsset
+		newAsset.URL = "https://example.com/sdk-2.0.0.zip"
+		newAsset.InstallDir = "sdk-new"
+		newAsset.SHA256 = digest([]byte("new"))
+		env.Fetcher.Fail(newAsset.URL, errors.New("download failed"))
+		m := manifestOf(map[string]manifest.Tool{"sdk": {
+			Version:       "2.0.0",
+			Platforms:     map[string]manifest.Asset{"linux_amd64": newAsset},
+			VerifyCommand: []string{"sdk", "--version"},
+			VerifyPattern: "sdk version {version}",
+		}})
+		statuses, err := j.StatusRecorded(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		if len(plan.Actions) != 1 || plan.Actions[0].Op != jig.OpUpgrade {
+			t.Fatalf("plan = %+v, want sdk upgrade", plan.Actions)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatalf("Apply() error = %v", err)
+		}
+		if results.Err() == nil {
+			t.Fatal("failed SDK upgrade reported success")
+		}
+		after, err := env.FS.ReadFile(_recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("record changed after failed upgrade:\nbefore %s\nafter  %s", before, after)
+		}
+	})
+}
+
+func TestStatusThenApplyPreservesPinnedExtraUnknownVersion(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	extra := manifest.Extra{Kind: "npm", Name: "package", Params: map[string]string{"version": "1.2.3"}}
+	m := &manifest.Manifest{Extras: []manifest.Extra{extra}}
+	entry := jig.RecordEntry{Name: "package", Kind: "npm", Version: "1.2.3", Extra: extra}
+	if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	f.npm.installed["package"] = ""
+
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].State != jig.StateOK || statuses[0].Have != "" {
+		t.Fatalf("Status() = %+v, want installed with unknown version", statuses)
+	}
+	if _, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Version != "1.2.3" {
+		t.Errorf("Record() = %+v, want preserved pinned version", entries)
+	}
+
+	recorded, err := j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) != 1 || recorded[0].State != jig.StateOK {
+		t.Errorf("StatusRecorded() = %+v, want StateOK", recorded)
+	}
+}
+
+func TestStatusRecordedComposesWithPlanOptions(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+	m := &manifest.Manifest{
+		Tools:  map[string]manifest.Tool{"tool": archiveTool(env, "tool", "2.0.0")},
+		Extras: []manifest.Extra{{Kind: "npm", Name: "always", Params: map[string]string{"version": "1.0.0"}, Reinstall: manifest.ReinstallAlways}},
+	}
+	entries := []jig.RecordEntry{
+		{Name: "tool", Kind: jig.KindTool, Version: "3.0.0", Asset: m.Tools["tool"].Platforms["linux_amd64"]},
+		{Name: "always", Kind: "npm", Version: "1.0.0", Extra: m.Extras[0]},
+	}
+	if err := jigtest.SeedRecord(env.FS, _recordPath, entries); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	down := j.Plan(statuses, jig.PlanOptions{Select: jig.Named("tool"), Downgrade: jig.Named("tool")})
+	if len(down.Actions) != 1 || down.Actions[0].Name != "tool" || down.Actions[0].Op != jig.OpDowngrade {
+		t.Errorf("downgrade plan = %+v, want tool downgrade", down.Actions)
+	}
+
+	entries[0].Version = "2.0.0"
+	if err := jigtest.SeedRecord(env.FS, _recordPath, entries); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err = j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forced := j.Plan(statuses, jig.PlanOptions{Force: true})
+	wantOps := map[string]jig.Op{"tool": jig.OpReinstall, "always": jig.OpReinstall}
+	if len(forced.Actions) != 2 {
+		t.Fatalf("force plan = %+v, want two reinstalls", forced.Actions)
+	}
+	for _, a := range forced.Actions {
+		if a.Op != wantOps[a.Name] {
+			t.Errorf("%s op = %s, want %s", a.Name, a.Op, wantOps[a.Name])
+		}
+	}
+}
+
+func TestStatusAndStatusRecordedParityAfterApply(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m := extrasManifest(env)
+	if results, _ := applyAll(t, j, m); results.Err() != nil {
+		t.Fatal(results.Err())
+	}
+	stubInstalled(env, filepath.Join(_dirs.Bin, "fnm"), "fnm", "1.0.0")
+	stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+
+	status, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status) != len(recorded) {
+		t.Fatalf("status lengths = %d and %d", len(status), len(recorded))
+	}
+	byName := func(statuses []jig.Status) map[string]jig.Status {
+		got := map[string]jig.Status{}
+		for _, s := range statuses {
+			got[s.Name] = s
+		}
+		return got
+	}
+	a, b := byName(status), byName(recorded)
+	for name, live := range a {
+		rec := b[name]
+		if live.Name != rec.Name || live.Kind != rec.Kind || live.State != rec.State || live.Want != rec.Want || live.Have != rec.Have {
+			t.Errorf("%s parity mismatch: live=%+v recorded=%+v", name, live, rec)
+		}
+		if live.Err != nil || rec.Err != nil {
+			t.Errorf("%s Err mismatch: live=%v recorded=%v", name, live.Err, rec.Err)
+		}
+		if !reflect.DeepEqual(live.Tool, rec.Tool) || !reflect.DeepEqual(live.Asset, rec.Asset) || !reflect.DeepEqual(live.Extra, rec.Extra) {
+			t.Errorf("%s manifest fields mismatch: live=%+v recorded=%+v", name, live, rec)
+		}
+	}
+}
+
+func TestStatusRecordedWithCommandsFromPath(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithCommandsFromPath(), jig.WithRecord(_recordPath))
+	m := extrasManifest(env)
+	entries := []jig.RecordEntry{
+		{Name: "fnm", Kind: jig.KindTool, Version: "1.0.0", Asset: m.Tools["fnm"].Platforms["linux_amd64"]},
+		{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: m.Tools["gh"].Platforms["linux_amd64"]},
+		{Name: "node", Kind: "runtime", Version: "", Extra: m.Extras[1]},
+		{Name: "typescript", Kind: "npm", Version: "5.0.0", Extra: m.Extras[0]},
+		{Name: "stack", Kind: "ext", Version: "", Extra: m.Extras[2]},
+	}
+	if err := jigtest.SeedRecord(env.FS, _recordPath, entries); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.StatusRecorded(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Plan(statuses, jig.PlanOptions{}).Empty() == false {
+		t.Error("status-recorded plan with WithCommandsFromPath is not empty")
+	}
+	if len(env.Runner.Calls()) != 0 {
+		t.Errorf("Runner calls = %v, want none", env.Runner.Calls())
 	}
 }
 

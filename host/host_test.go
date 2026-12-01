@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/rauny-brandao/jig/jigtest"
 )
 
 // TestMain lets the test binary act as the command under test: when
@@ -88,6 +90,18 @@ func TestWrapBatch(t *testing.T) {
 	name, _ = wrapBatch("darwin", "/bin/tool.cmd", nil)
 	if name != "/bin/tool.cmd" {
 		t.Errorf("darwin = %q", name)
+	}
+}
+
+func TestFSExistsLstatConformance(t *testing.T) {
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "symlink-probe")
+	if err := os.Symlink(filepath.Join(dir, "missing"), probe); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_ = os.Remove(probe)
+	if err := jigtest.CheckFSExistsLstat(FS{}, dir); err != nil {
+		t.Fatalf("CheckFSExistsLstat(host.FS) = %v", err)
 	}
 }
 

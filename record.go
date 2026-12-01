@@ -21,6 +21,11 @@ import (
 // used, or no Apply has written the record yet.
 var ErrNoRecord = errors.New("no install record")
 
+// ErrRecordUpdate means Apply could not read or write the install record.
+// A record error does not stop or undo any action; callers can distinguish
+// a record error from context cancellation with errors.Is(err, ErrRecordUpdate).
+var ErrRecordUpdate = errors.New("update install record")
+
 // _recordFormat is the version of the record file's layout.
 const _recordFormat = 1
 
@@ -34,7 +39,8 @@ const _recordFormat = 1
 // before the record existed is recorded on its next Apply, even of an empty
 // plan. Extras checked WithCommandsFromPath are not added, because they were
 // found through tools jig may not manage. An unreadable record is replaced
-// with what Apply knows, and Apply reports that it was.
+// with what Apply knows, and Apply reports that it was. Apply record read or
+// write failures wrap ErrRecordUpdate.
 func WithRecord(path string) Option {
 	return func(j *Jig) { j.recordPath = path }
 }
@@ -118,8 +124,14 @@ func (j *Jig) updateRecord(plan Plan, results Results) error {
 		byName[e.Name] = e
 	}
 	for _, s := range plan.seen {
-		if s.State.Installed() && !s.viaPath {
-			byName[s.Name] = RecordEntry{Name: s.Name, Kind: s.Kind, Version: s.Have, Asset: s.Asset, Extra: s.Extra}
+		if s.State.Installed() && !s.viaPath && !s.fromRecord {
+			ver := s.Have
+			if ver == "" {
+				if prev, ok := byName[s.Name]; ok && prev.Kind == s.Kind {
+					ver = prev.Version
+				}
+			}
+			byName[s.Name] = RecordEntry{Name: s.Name, Kind: s.Kind, Version: ver, Asset: s.Asset, Extra: s.Extra}
 		}
 	}
 	for _, r := range results {

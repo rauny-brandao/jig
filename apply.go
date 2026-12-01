@@ -77,7 +77,8 @@ func (rs Results) Err() error {
 // not stop unrelated ones; check Results.Err. onEvent, which may be nil, is
 // never called concurrently. With WithRecord, Apply then updates the install
 // record. The error is non-nil only when ctx ends before the plan finishes or
-// the record could not be updated; the results are complete either way.
+// the record could not be updated (wrapping ErrRecordUpdate); the results are
+// complete either way.
 func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Results, error) {
 	var emitMu sync.Mutex
 	emit := func(e Event) {
@@ -229,7 +230,7 @@ func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Result
 		errs = append(errs, fmt.Errorf("apply: %w", err))
 	}
 	if err := j.updateRecord(plan, results); err != nil {
-		errs = append(errs, fmt.Errorf("apply: update record: %w", err))
+		errs = append(errs, fmt.Errorf("apply: %w: %w", ErrRecordUpdate, err))
 	}
 	return results, errors.Join(errs...)
 }
