@@ -127,6 +127,9 @@ func (e Env) run(ctx context.Context, timeout time.Duration, env []string, name 
 		return result, fmt.Errorf("run %s: %w", commandLine(name, args), err)
 	}
 	if result.ExitCode != 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result, fmt.Errorf("run %s: %w", commandLine(name, args), ctxErr)
+		}
 		return result, &CommandError{Command: commandLine(name, args), Result: result}
 	}
 	return result, nil
