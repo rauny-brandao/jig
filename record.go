@@ -96,7 +96,9 @@ func (j *Jig) PlanRemoveRecorded(keep *manifest.Manifest, opts RemoveOptions) (P
 }
 
 // updateRecord brings the record in line with what applying plan found and
-// did.
+// did. Plan.seen contains only statuses matched by the plan filter (or every
+// status for a nil filter), so applying one filtered plan cannot overwrite
+// status updates for items in another filtered plan.
 func (j *Jig) updateRecord(plan Plan, results Results) error {
 	if j.recordPath == "" {
 		return nil

@@ -47,12 +47,15 @@ type Action struct {
 	Blocked error
 }
 
-// Plan is the ordered list of changes Apply will make.
+// Plan is the ordered list of changes Apply will make. Its internal seen
+// statuses are limited to the Select filter, or contain every status for a
+// nil filter, so record updates are scoped without losing full-plan adoption.
 type Plan struct {
 	Actions []Action
 
 	source *manifest.Manifest
-	// seen are the statuses the plan was made from, for the install record.
+	// seen are selected statuses the plan was made from, for the install record.
+	// A nil Select in Plan or PlanRemove includes every status.
 	seen []Status
 }
 
@@ -106,7 +109,7 @@ type PlanOptions struct {
 // the manifest, in dependency order. Unsupported items are never planned.
 // Planning has no side effects, so a plan can be shown as a dry run.
 func (j *Jig) Plan(statuses []Status, opts PlanOptions) Plan {
-	plan := Plan{source: sourceOf(statuses), seen: slices.Clone(statuses)}
+	plan := Plan{source: sourceOf(statuses), seen: selectedStatuses(statuses, opts.Select)}
 	for _, s := range statuses {
 		if opts.Select != nil && !opts.Select(s) {
 			continue
@@ -148,7 +151,7 @@ type RemoveOptions struct {
 // it. Removing a tool deletes the files jig installed for it; removing an
 // extra goes through its handler.
 func (j *Jig) PlanRemove(statuses []Status, opts RemoveOptions) Plan {
-	plan := Plan{source: sourceOf(statuses), seen: slices.Clone(statuses)}
+	plan := Plan{source: sourceOf(statuses), seen: selectedStatuses(statuses, opts.Select)}
 	for _, s := range slices.Backward(statuses) {
 		if !s.State.Installed() || opts.Select != nil && !opts.Select(s) {
 			continue
@@ -156,6 +159,19 @@ func (j *Jig) PlanRemove(statuses []Status, opts RemoveOptions) Plan {
 		plan.Actions = append(plan.Actions, actionFor(OpRemove, s))
 	}
 	return plan
+}
+
+func selectedStatuses(statuses []Status, selectFilter Filter) []Status {
+	if selectFilter == nil {
+		return slices.Clone(statuses)
+	}
+	var selected []Status
+	for _, s := range statuses {
+		if selectFilter(s) {
+			selected = append(selected, s)
+		}
+	}
+	return selected
 }
 
 func actionFor(op Op, s Status) Action {
