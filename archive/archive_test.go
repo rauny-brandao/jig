@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/rauny-brandao/jig/archive"
@@ -67,6 +68,406 @@ func TestExtractZipSymlinks(t *testing.T) {
 	escaping := writeZip(t, []entry{{name: "link", body: "../../outside", typeflag: tar.TypeSymlink}})
 	if _, err := (archive.Extractor{}).Extract(escaping, "zip", t.TempDir()); !errors.Is(err, archive.ErrUnsafePath) {
 		t.Errorf("escaping zip symlink: error = %v, want ErrUnsafePath", err)
+	}
+}
+
+func TestExtractRejectsOversizedZipSymlinkTarget(t *testing.T) {
+	skipWithoutSymlinks(t)
+	src := writeZip(t, []entry{{name: "link", body: strings.Repeat("x", 4097), typeflag: tar.TypeSymlink}})
+	_, err := (archive.Extractor{}).Extract(src, manifest.FormatZip, t.TempDir())
+	if !errors.Is(err, archive.ErrUnsafePath) {
+		t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+	}
+}
+
+func TestExtractorIsComparable(t *testing.T) {
+	leftZero := archive.Extractor{}
+	rightZero := archive.Extractor{}
+	if leftZero != rightZero {
+		t.Fatal("zero Extractor values are not equal")
+	}
+	left := any(archive.Extractor{})
+	right := any(archive.Extractor{})
+	if left != right {
+		t.Fatal("comparing comparable Extractor values through any failed")
+	}
+}
+
+func TestExtractRejectsAbsoluteSymlinksByDefault(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz, manifest.FormatTarBz2} {
+		t.Run(string(format), func(t *testing.T) {
+			var src string
+			switch format {
+			case manifest.FormatTarBz2:
+				src = filepath.Join("testdata", "abs-symlink.tar.bz2")
+			default:
+				entries := []entry{{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"}}
+				if format == manifest.FormatZip {
+					src = writeZip(t, entries)
+				} else {
+					src = writeTarGz(t, entries)
+				}
+			}
+			_, err := (archive.Extractor{}).Extract(src, format, t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+}
+
+func TestExtractAllowsAbsoluteSymlinksInPolicy(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz, manifest.FormatTarXz, manifest.FormatTarBz2} {
+		t.Run(string(format), func(t *testing.T) {
+			var src string
+			if format == manifest.FormatTarBz2 {
+				src = filepath.Join("testdata", "abs-symlink.tar.bz2")
+			} else {
+				entries := []entry{{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local//bin/./init"}}
+				src = writeArchive(t, format, entries)
+			}
+			var gotEntry, gotTarget string
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, target string) bool {
+				gotEntry = entry
+				gotTarget = target
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			dest := t.TempDir()
+			if _, err := extractor.Extract(src, format, dest); err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if gotEntry != "rootfs/sbin/init" {
+				t.Errorf("AbsoluteSymlinkPolicy entry = %q, want %q", gotEntry, "rootfs/sbin/init")
+			}
+			if gotTarget != "/usr/local/bin/init" {
+				t.Errorf("AbsoluteSymlinkPolicy target = %q, want %q", gotTarget, "/usr/local/bin/init")
+			}
+			link := filepath.Join(dest, "rootfs", "sbin", "init")
+			got, err := os.Readlink(link)
+			if err != nil {
+				t.Fatalf("Readlink(%s): %v", link, err)
+			}
+			if got != "/usr/local/bin/init" {
+				t.Errorf("Readlink(%s) = %q, want %q", link, got, "/usr/local/bin/init")
+			}
+			if strings.Contains(got, `\`) {
+				t.Errorf("Readlink(%s) = %q, want POSIX separators", link, got)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsAbsoluteSymlinksOutsidePolicy(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{{name: "etc/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"}}
+			var src string
+			if format == manifest.FormatZip {
+				src = writeZip(t, entries)
+			} else {
+				src = writeTarGz(t, entries)
+			}
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			_, err := extractor.Extract(src, format, t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsUnsafeAbsoluteSymlinkTargetsEvenWhenAllowed(t *testing.T) {
+	skipWithoutSymlinks(t)
+	tests := []struct {
+		name    string
+		target  string
+		formats []manifest.Format
+	}{
+		{name: "parent traversal", target: "/usr/../etc/passwd", formats: []manifest.Format{manifest.FormatZip, manifest.FormatTarGz}},
+		{name: "UNC", target: "//server/share", formats: []manifest.Format{manifest.FormatZip, manifest.FormatTarGz}},
+		{name: "drive prefix", target: "C:/Windows/System32", formats: []manifest.Format{manifest.FormatZip, manifest.FormatTarGz}},
+		{name: "root drive prefix", target: "/C:/foo", formats: []manifest.Format{manifest.FormatZip, manifest.FormatTarGz}},
+		{name: "backslash", target: `\usr\bin`, formats: []manifest.Format{manifest.FormatZip, manifest.FormatTarGz}},
+		{name: "empty", target: "", formats: []manifest.Format{manifest.FormatZip, manifest.FormatTarGz}},
+		{name: "NUL", target: "/usr/bin\x00init", formats: []manifest.Format{manifest.FormatZip}},
+	}
+	for _, tt := range tests {
+		for _, format := range tt.formats {
+			t.Run(tt.name+"/"+string(format), func(t *testing.T) {
+				entries := []entry{{name: "rootfs/test/link", typeflag: tar.TypeSymlink, link: tt.target}}
+				src := writeArchive(t, format, entries)
+				invoked := false
+				extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(string, string) bool {
+					invoked = true
+					return true
+				})}
+				_, err := extractor.Extract(src, format, t.TempDir())
+				if !errors.Is(err, archive.ErrUnsafePath) {
+					t.Fatalf("Extract() target %q error = %v, want ErrUnsafePath", tt.target, err)
+				}
+				if invoked {
+					t.Errorf("AbsoluteSymlinkPolicy was invoked for malformed target %q", tt.target)
+				}
+			})
+		}
+	}
+}
+
+func TestExtractRejectsWritesThroughAllowedAbsoluteSymlinks(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run(string(format), func(t *testing.T) {
+			outsideTarget := "/tmp/jig-outside-target"
+			outsideDir := ""
+			if runtime.GOOS != "windows" {
+				outsideDir = t.TempDir()
+				outsideTarget = filepath.ToSlash(outsideDir)
+			}
+			entries := []entry{
+				{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: outsideTarget},
+				{name: "rootfs/sbin/init/tool", body: "x", mode: 0o755, typeflag: tar.TypeReg},
+			}
+			src := writeArchive(t, format, entries)
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			_, err := extractor.Extract(src, format, t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+			if outsideDir != "" {
+				if _, err := os.Lstat(filepath.Join(outsideDir, "tool")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("file was written inside absolute target temp dir: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractRootAbsoluteSymlinkPolicy(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run("allowed/"+string(format), func(t *testing.T) {
+			src := writeArchive(t, format, []entry{{name: "rootfs/test/link", typeflag: tar.TypeSymlink, link: "/"}})
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, target string) bool {
+				return entry == "rootfs/test/link" && target == "/"
+			})}
+			dest := t.TempDir()
+			if _, err := extractor.Extract(src, format, dest); err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			got, err := os.Readlink(filepath.Join(dest, "rootfs", "test", "link"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != "/" {
+				t.Errorf("Readlink() = %q, want /", got)
+			}
+		})
+		t.Run("rejected/"+string(format), func(t *testing.T) {
+			src := writeArchive(t, format, []entry{{name: "rootfs/test/link", typeflag: tar.TypeSymlink, link: "/"}})
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(string, string) bool { return false })}
+			_, err := extractor.Extract(src, format, t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+}
+
+func TestExtractAllowsRelativeChainIntoAllowedAbsoluteSymlink(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "rootfs/usr/bin/vi", typeflag: tar.TypeSymlink, link: "/etc/alternatives/vi"},
+				{name: "rootfs/usr/bin/view", typeflag: tar.TypeSymlink, link: "vi"},
+			}
+			src := writeArchive(t, format, entries)
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			dest := t.TempDir()
+			if _, err := extractor.Extract(src, format, dest); err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			got, err := os.Readlink(filepath.Join(dest, "rootfs", "usr", "bin", "view"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != "vi" {
+				t.Errorf("Readlink(view) = %q, want vi", got)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsRelativeChainsOutsideAllowedSubtree(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		for _, tt := range []struct {
+			name    string
+			entries []entry
+		}{
+			{
+				name: "relative entry",
+				entries: []entry{
+					{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"},
+					{name: "foo", typeflag: tar.TypeSymlink, link: "rootfs/sbin/init"},
+				},
+			},
+			{
+				name: "relative mid path",
+				entries: []entry{
+					{name: "rootfs/lib", typeflag: tar.TypeSymlink, link: "/usr/lib"},
+					{name: "x", typeflag: tar.TypeSymlink, link: "rootfs/lib/libc.so"},
+				},
+			},
+		} {
+			t.Run(tt.name+"/"+string(format), func(t *testing.T) {
+				src := writeArchive(t, format, tt.entries)
+				extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+					return strings.HasPrefix(entry, "rootfs/")
+				})}
+				_, err := extractor.Extract(src, format, t.TempDir())
+				if !errors.Is(err, archive.ErrUnsafePath) {
+					t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+				}
+			})
+		}
+	}
+}
+
+func TestExtractRejectsCaseAliasingEscapes(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run("default/"+string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "a/b", typeflag: tar.TypeSymlink, link: ".."},
+				{name: "x", typeflag: tar.TypeSymlink, link: "A/B/../.."},
+			}
+			dest := t.TempDir()
+			_, err := archive.Extractor{}.Extract(writeArchive(t, format, entries), format, dest)
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+			for _, name := range []string{"a/b", "x"} {
+				if _, err := os.Lstat(filepath.Join(dest, filepath.FromSlash(name))); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("symlink %q remained after rejection: %v", name, err)
+				}
+			}
+		})
+		t.Run("policy/"+string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "rootfs/etc", typeflag: tar.TypeSymlink, link: "/etc"},
+				{name: "x", typeflag: tar.TypeSymlink, link: "ROOTFS/ETC/hosts"},
+			}
+			dest := t.TempDir()
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			_, err := extractor.Extract(writeArchive(t, format, entries), format, dest)
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+			for _, name := range []string{"rootfs/etc", "x"} {
+				if _, err := os.Lstat(filepath.Join(dest, filepath.FromSlash(name))); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("symlink %q remained after rejection: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractRejectsTarHardLinksThroughAllowedAbsoluteSymlinks(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatTarGz, manifest.FormatTarXz} {
+		for _, tt := range []struct {
+			name    string
+			entries []entry
+		}{
+			{
+				name: "source",
+				entries: []entry{
+					{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"},
+					{name: "copy", typeflag: tar.TypeLink, link: "rootfs/sbin/init"},
+				},
+			},
+			{
+				name: "target through symlink",
+				entries: []entry{
+					{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"},
+					{name: "rootfs/sbin/init/copy", typeflag: tar.TypeLink, link: "rootfs/file"},
+				},
+			},
+		} {
+			t.Run(tt.name+"/"+string(format), func(t *testing.T) {
+				src := writeArchive(t, format, tt.entries)
+				extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+					return strings.HasPrefix(entry, "rootfs/")
+				})}
+				_, err := extractor.Extract(src, format, t.TempDir())
+				if !errors.Is(err, archive.ErrUnsafePath) {
+					t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+				}
+			})
+		}
+	}
+}
+
+func TestExtractRejectsAllowedAbsoluteSymlinkAncestors(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"},
+				{name: "rootfs/sbin/init/tool", typeflag: tar.TypeSymlink, link: "safe"},
+			}
+			var src string
+			if format == manifest.FormatZip {
+				src = writeZip(t, entries)
+			} else {
+				src = writeTarGz(t, entries)
+			}
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			_, err := extractor.Extract(src, format, t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+}
+
+func TestExtractRejectsRelativeSymlinksThroughAllowedAbsoluteSymlinks(t *testing.T) {
+	skipWithoutSymlinks(t)
+	for _, format := range []manifest.Format{manifest.FormatZip, manifest.FormatTarGz} {
+		t.Run(string(format), func(t *testing.T) {
+			entries := []entry{
+				{name: "rootfs/sbin/init", typeflag: tar.TypeSymlink, link: "/usr/local/bin/init"},
+				{name: "foo", typeflag: tar.TypeSymlink, link: "bar"},
+				{name: "bar", typeflag: tar.TypeSymlink, link: "rootfs/sbin/init"},
+			}
+			var src string
+			if format == manifest.FormatZip {
+				src = writeZip(t, entries)
+			} else {
+				src = writeTarGz(t, entries)
+			}
+			extractor := archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, _ string) bool {
+				return strings.HasPrefix(entry, "rootfs/")
+			})}
+			_, err := extractor.Extract(src, format, t.TempDir())
+			if !errors.Is(err, archive.ErrUnsafePath) {
+				t.Fatalf("Extract() error = %v, want ErrUnsafePath", err)
+			}
+		})
 	}
 }
 
@@ -209,6 +610,21 @@ func TestExtractRejectsUnsupportedFormats(t *testing.T) {
 		if _, err := (archive.Extractor{}).Extract("unused", format, t.TempDir()); err == nil {
 			t.Errorf("Extract(format %q) succeeded, want error", format)
 		}
+	}
+}
+
+func writeArchive(t *testing.T, format manifest.Format, entries []entry) string {
+	t.Helper()
+	switch format {
+	case manifest.FormatZip:
+		return writeZip(t, entries)
+	case manifest.FormatTarGz:
+		return writeTarGz(t, entries)
+	case manifest.FormatTarXz:
+		return writeTarXz(t, entries)
+	default:
+		t.Fatalf("writeArchive: unsupported format %q", format)
+		return ""
 	}
 }
 
