@@ -129,8 +129,13 @@ go run github.com/rauny-brandao/jig/cmd/jig-checksums@latest -f tools.yaml      
 go run github.com/rauny-brandao/jig/cmd/jig-checksums@latest -f tools.yaml -check   # verify in CI
 ```
 
-`jig-checksums` downloads every asset and rewrites only the `sha256` fields, preserving comments and
-formatting.
+`jig-checksums` downloads tool assets and pinned npm tarballs and rewrites the `sha256` and
+`npm-global` `integrity` fields while preserving comments and formatting. Use `-base base.yaml` to
+check only new or changed tool assets and npm extras relative to a previous manifest. Diff mode
+combines with `-tool` for a further item filter. Use `-npm=false` to opt out of npm integrity refresh
+(for private-registry or offline workflows), and `-npm-registry` to select another registry. Periodic
+full `-check` runs remain worthwhile because `-base` skips entries unchanged relative to the base
+manifest.
 
 ### Testing with `jigtest`
 
