@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/rauny-brandao/jig"
+	"github.com/rauny-brandao/jig/fetch"
 	"github.com/rauny-brandao/jig/jigtest"
 	"github.com/rauny-brandao/jig/manifest"
 )
@@ -588,6 +591,57 @@ func TestApplyRejectsChecksumMismatchAndKeepsTheOldBinary(t *testing.T) {
 			}
 			if files := env.FS.Files(_dirs.Cache); len(files) != 0 {
 				t.Errorf("cache not cleaned up: %v", files)
+			}
+		})
+	}
+}
+
+func TestDownloadErrorsDoNotDoublePrefix(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		makeFetcher func(*jigtest.Env) (jig.Fetcher, string)
+		want        string
+		notWant     string
+	}{
+		{
+			name: "fetch client",
+			makeFetcher: func(*jigtest.Env) (jig.Fetcher, string) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "unavailable", http.StatusBadGateway)
+				}))
+				t.Cleanup(server.Close)
+				return &fetch.Client{HTTP: server.Client()}, server.URL + "/asset"
+			},
+			want:    "download http",
+			notWant: "download: download ",
+		},
+		{
+			name: "generic fetcher",
+			makeFetcher: func(env *jigtest.Env) (jig.Fetcher, string) {
+				env.Fetcher.Fail("https://example.com/generic", errors.New("generic failure"))
+				return env.Fetcher, "https://example.com/generic"
+			},
+			want: "download: generic failure",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			deps := env.Deps()
+			fetcher, url := tt.makeFetcher(env)
+			deps.Fetcher = fetcher
+			j, err := jig.New(deps, _dirs, _linux)
+			if err != nil {
+				t.Fatal(err)
+			}
+			asset := manifest.Asset{URL: url, SHA256: digest([]byte("body")), BinaryName: "tool"}
+			tool := manifest.Tool{Version: "1.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}}
+			results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"tool": tool}))
+			err = results.Err()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Apply() error = %v, want substring %q", err, tt.want)
+			}
+			if tt.notWant != "" && strings.Contains(err.Error(), tt.notWant) {
+				t.Fatalf("Apply() error = %v, contains doubled prefix", err)
 			}
 		})
 	}

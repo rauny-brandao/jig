@@ -99,6 +99,125 @@ func TestApplyRecordsWhatItInstalls(t *testing.T) {
 	}
 }
 
+func TestSequentialFilteredApplyPreservesSharedSnapshotItems(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m := manifestOf(map[string]manifest.Tool{
+		"a": archiveTool(env, "a", "2.0.0"),
+		"b": archiveTool(env, "b", "2.0.0"),
+	})
+	stubInstalled(env, filepath.Join(_dirs.Bin, "a"), "a", "1.0.0")
+	stubInstalled(env, filepath.Join(_dirs.Bin, "b"), "b", "1.0.0")
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	applyPlan(t, j, j.Plan(statuses, jig.PlanOptions{Select: jig.Named("a")}))
+	applyPlan(t, j, j.Plan(statuses, jig.PlanOptions{Select: jig.Named("b")}))
+
+	entries, err := j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := make(map[string]string)
+	for _, e := range entries {
+		versions[e.Name] = e.Version
+	}
+	if versions["a"] != "2.0.0" || versions["b"] != "2.0.0" {
+		t.Errorf("record versions = %v, want a=2.0.0 b=2.0.0", versions)
+	}
+}
+
+func TestFilteredAdoptionUsesOnlySelectedStatuses(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		selectFilter jig.Filter
+		want         []string
+	}{
+		{"selected", jig.Named("fnm"), []string{"fnm"}},
+		{"nil selects all", nil, []string{"fnm", "node"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			f := newFakes()
+			m := &manifest.Manifest{
+				Tools:  map[string]manifest.Tool{"fnm": archiveTool(env, "fnm", "1.0.0")},
+				Extras: []manifest.Extra{{Kind: "runtime", Name: "node", Requires: []string{"fnm"}}},
+			}
+			stubInstalled(env, filepath.Join(_dirs.Bin, "fnm"), "fnm", "1.0.0")
+			f.runtime.installed["node"] = ""
+			path := filepath.Join(t.TempDir(), "record.json")
+			j := newJig(t, env, _linux, f.option(), jig.WithRecord(path))
+			statuses, err := j.Status(t.Context(), m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			applyPlan(t, j, j.Plan(statuses, jig.PlanOptions{Select: tt.selectFilter}))
+			if got := recordedNames(t, j); !slices.Equal(got, tt.want) {
+				t.Errorf("recorded %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFilteredPlanRemoveDoesNotClobberUnselectedItems(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m1 := extrasManifest(env)
+	applyPlan(t, j, j.Plan(mustStatus(t, j, m1), jig.PlanOptions{}))
+	stubInstalled(env, filepath.Join(_dirs.Bin, "fnm"), "fnm", "1.0.0")
+	stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+
+	m2 := extrasManifest(env)
+	m2.Tools["fnm"] = archiveTool(env, "fnm", "2.0.0")
+	statuses, err := j.Status(t.Context(), m2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyPlan(t, j, j.Plan(statuses, jig.PlanOptions{Select: jig.Named("fnm")}))
+
+	entries, err := j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := make(map[string]string)
+	for _, e := range entries {
+		versions[e.Name] = e.Version
+	}
+	if versions["fnm"] != "2.0.0" {
+		t.Fatalf("record fnm version = %q, want 2.0.0", versions["fnm"])
+	}
+
+	removePlan := j.PlanRemove(statuses, jig.RemoveOptions{Select: jig.Named("gh")})
+	if !slices.Contains(actionNames(removePlan), "gh") {
+		t.Fatalf("remove plan actions = %v, want gh", actionNames(removePlan))
+	}
+	applyPlan(t, j, removePlan)
+
+	entries, err = j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions = make(map[string]string)
+	for _, e := range entries {
+		versions[e.Name] = e.Version
+	}
+	if _, exists := versions["gh"]; exists {
+		t.Errorf("record still contains removed gh: %v", versions)
+	}
+	if versions["fnm"] != "2.0.0" {
+		t.Errorf("record fnm version = %q, want upgraded 2.0.0 preserved", versions["fnm"])
+	}
+	for _, name := range []string{"node", "typescript"} {
+		if _, exists := versions[name]; !exists {
+			t.Errorf("record lost unselected item %q: %v", name, versions)
+		}
+	}
+}
+
 func TestApplyAdoptsItemsFoundInstalled(t *testing.T) {
 	env := jigtest.NewEnv()
 	f := newFakes()
@@ -121,7 +240,7 @@ func TestApplyAdoptsItemsFoundInstalled(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan := j.Plan(statuses, jig.PlanOptions{Select: jig.Named()})
+			plan := j.Plan(statuses, jig.PlanOptions{Select: jig.Named("fnm", "node")})
 			if !plan.Empty() {
 				t.Fatalf("plan = %v, want empty", actionNames(plan))
 			}
@@ -343,15 +462,18 @@ func TestApplyReplacesAnUnreadableRecord(t *testing.T) {
 	m := extrasManifest(env)
 	stubInstalled(env, filepath.Join(_dirs.Bin, "fnm"), "fnm", "1.0.0")
 
-	_, err := j.Apply(t.Context(), j.Plan(mustStatus(t, j, m), jig.PlanOptions{Select: jig.Named("gh")}), nil)
+	_, err := j.Apply(t.Context(), j.Plan(mustStatus(t, j, m), jig.PlanOptions{Select: jig.Named("fnm", "gh")}), nil)
 	if err == nil || !strings.Contains(err.Error(), "replaced unreadable record") {
 		t.Errorf("Apply() error = %v, want the record reported as replaced", err)
 	}
 	if got := recordedNames(t, j); !slices.Equal(got, []string{"fnm", "gh"}) {
-		t.Errorf("recorded %v, want fnm, found installed, and gh, installed", got)
+		t.Errorf("recorded %v, want fnm (found installed) and gh (installed)", got)
 	}
 	if _, err := j.Apply(t.Context(), j.Plan(mustStatus(t, j, m), jig.PlanOptions{Select: jig.Named()}), nil); err != nil {
 		t.Errorf("second Apply() error = %v, want the record repaired", err)
+	}
+	if got := recordedNames(t, j); !slices.Equal(got, []string{"fnm", "gh"}) {
+		t.Errorf("recorded after empty Apply = %v, want fnm and gh", got)
 	}
 }
 

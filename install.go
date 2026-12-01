@@ -24,6 +24,16 @@ const (
 	_dirPerm    = 0o755
 )
 
+func wrapDownloadError(err error) error {
+	if err != nil {
+		msg := err.Error()
+		if strings.HasPrefix(msg, "download ") || strings.HasPrefix(msg, "download:") {
+			return err
+		}
+	}
+	return fmt.Errorf("download: %w", err)
+}
+
 // installTool downloads, verifies and installs one tool. The download and
 // extraction live in a per-tool cache directory that is removed afterwards,
 // and each binary is written beside its destination and renamed into place,
@@ -86,12 +96,12 @@ func (j *Jig) installTool(ctx context.Context, action Action) error {
 func (j *Jig) download(ctx context.Context, asset manifest.Asset, dest string) error {
 	if vf, ok := j.deps.Fetcher.(VerifyingFetcher); ok {
 		if err := vf.DownloadVerified(ctx, asset.URL, dest, asset.SHA256); err != nil {
-			return fmt.Errorf("download: %w", err)
+			return wrapDownloadError(err)
 		}
 		return nil
 	}
 	if err := j.deps.Fetcher.Download(ctx, asset.URL, dest); err != nil {
-		return fmt.Errorf("download: %w", err)
+		return wrapDownloadError(err)
 	}
 	data, err := j.deps.FS.ReadFile(dest)
 	if err != nil {
