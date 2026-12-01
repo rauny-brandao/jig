@@ -45,6 +45,9 @@ func TestCompareFollowsSemverPrecedence(t *testing.T) {
 	if mustParse(t, "1.0.0+a").Compare(mustParse(t, "1.0.0+b")) != 0 {
 		t.Error("build metadata must not affect ordering")
 	}
+	if mustParse(t, "1.2.3-99999999999999999999999").Compare(mustParse(t, "1.2.3-2")) <= 0 {
+		t.Error("huge numeric pre-release identifier must sort greater than 2")
+	}
 }
 
 func TestFromOutput(t *testing.T) {
@@ -66,6 +69,62 @@ func TestFromOutput(t *testing.T) {
 				t.Errorf("FromOutput() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseSemverGuards(t *testing.T) {
+	accepted := []string{
+		"1.2.3", " 1.2.3\n", "  v1.2.3  ", "1.2.3+build-1",
+		"1.2.3-alpha-1+build-2", "1.2.3-01a",
+	}
+	for _, s := range accepted {
+		if _, err := version.Parse(s); err != nil {
+			t.Errorf("Parse(%q) error = %v", s, err)
+		}
+	}
+
+	bad := []string{
+		"-1.0.0", "1.-2.0", "1.2.-3", "01.2.3", "1.02.3", "1.2.03",
+		"1.2", "1.2.3-", "1.2.3-alpha..1", "1.2.3-.alpha", "1.2.3-alpha.",
+		"1.2.3-01", "1.2.3-alpha!", "1.2.3+", "1.2.3+a..b", "1.2.3+a!b",
+		"1.2.3-a+b+c", "v 1.2.3", "99999999999999999999999.0.0",
+	}
+	for _, s := range bad {
+		if _, err := version.Parse(s); err == nil {
+			t.Errorf("Parse(%q) succeeded, want rejection", s)
+		}
+	}
+	for _, s := range []string{"1.2.3-0", "1.2.3-0a", "1.2.3+001", "1.2.3-alpha+001"} {
+		if _, err := version.Parse(s); err != nil {
+			t.Errorf("Parse(%q) error = %v", s, err)
+		}
+	}
+}
+
+func TestAtLeast(t *testing.T) {
+	tests := []struct {
+		have, min string
+		want      bool
+	}{
+		{"1.2.3", "1.2.3", true},
+		{"2.0.0", "1.9.9", true},
+		{"1.9.9", "2.0.0", false},
+		{"1.0.0", "1.0.0-alpha", true},
+		{"1.0.0-alpha.2", "1.0.0-alpha.1", true},
+		{"1.0.0+002", "1.0.0+001", true},
+		{"1.0.0+001", "1.0.0+002", true},
+		{"v1.2.3", "1.2.3", true},
+		{"1.2.3", "v1.2.3", true},
+		{"1.0.0-alpha", "1.0.0", false},
+		{"", "1.0.0", false},
+		{"1.2.3", "", false},
+		{"1.2", "1.0.0", false},
+		{"1.2.3-01", "1.0.0", false},
+	}
+	for _, tt := range tests {
+		if got := version.AtLeast(tt.have, tt.min); got != tt.want {
+			t.Errorf("AtLeast(%q, %q) = %v, want %v", tt.have, tt.min, got, tt.want)
+		}
 	}
 }
 

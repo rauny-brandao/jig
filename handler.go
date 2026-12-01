@@ -26,7 +26,7 @@ var (
 	// requires failed to install.
 	ErrRequirementFailed = errors.New("requirement failed")
 	// ErrRequirementMissing means an action was not run because an item it
-	// requires is neither installed nor part of the plan.
+	// requires is neither installed nor planned to run.
 	ErrRequirementMissing = errors.New("requirement not installed")
 	// ErrNotManaged is returned by Handler.Remove when the item is installed
 	// somewhere the handler does not manage, so it is left in place. Apply

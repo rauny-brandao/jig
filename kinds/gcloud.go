@@ -29,7 +29,7 @@ var _gcloudComponentFields = fields{}
 var _gcloudComponentName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // Kind implements jig.Handler.
-func (GcloudComponent) Kind() jig.Kind { return "gcloud-component" }
+func (GcloudComponent) Kind() jig.Kind { return manifest.KindGcloudComponent }
 
 // Validate implements jig.Handler.
 func (GcloudComponent) Validate(e manifest.Extra) error {

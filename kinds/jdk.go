@@ -32,7 +32,7 @@ type JDK struct{}
 var _jdkFields = fields{optional: []string{"jvm"}}
 
 // Kind implements jig.Handler.
-func (JDK) Kind() jig.Kind { return "jdk" }
+func (JDK) Kind() jig.Kind { return manifest.KindJDK }
 
 // Validate implements jig.Handler.
 func (JDK) Validate(e manifest.Extra) error { return _jdkFields.validate(e) }
@@ -43,7 +43,7 @@ func (JDK) Validate(e manifest.Extra) error { return _jdkFields.validate(e) }
 func (JDK) Detect(ctx context.Context, env jig.Env, extras []manifest.Extra) (map[string]jig.Detected, error) {
 	found := map[string]jig.Detected{}
 	for _, e := range extras {
-		result, err := env.Probe(ctx, env.Command("cs"), "java-home", "--jvm", jvmSelector(e), "--mode", "offline")
+		result, err := env.Probe(ctx, env.Command("cs"), "java-home", "--jvm", JVMSelector(e), "--mode", "offline")
 		if err != nil {
 			found[e.Name] = jig.Detected{}
 			continue
@@ -57,7 +57,7 @@ func (JDK) Detect(ctx context.Context, env jig.Env, extras []manifest.Extra) (ma
 // Install implements jig.Handler; `cs java-home` downloads the JVM when it is
 // missing.
 func (JDK) Install(ctx context.Context, env jig.Env, e manifest.Extra) error {
-	_, err := env.Mutate(ctx, nil, env.Command("cs"), "java-home", "--jvm", jvmSelector(e))
+	_, err := env.Mutate(ctx, nil, env.Command("cs"), "java-home", "--jvm", JVMSelector(e))
 	return err
 }
 
@@ -91,7 +91,9 @@ func (h JDK) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
 	return nil
 }
 
-func jvmSelector(e manifest.Extra) string {
+// JVMSelector returns the Coursier JVM selector: jvm when set, otherwise the
+// extra name.
+func JVMSelector(e manifest.Extra) string {
 	if jvm := e.Param("jvm"); jvm != "" {
 		return jvm
 	}

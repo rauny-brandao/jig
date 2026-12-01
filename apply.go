@@ -220,6 +220,7 @@ func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Result
 
 			if action.Op != OpRemove {
 				if hook, ok := j.postInstall[action.Name]; ok {
+					info.Env = env
 					if err := hook(ctx, info); err != nil {
 						fail(fmt.Errorf("%w: %w", ErrHook, err))
 						return
@@ -326,7 +327,7 @@ func (j *Jig) apply(ctx context.Context, env Env, action Action) (InstallInfo, e
 	if err := h.Install(ctx, env, action.Extra); err != nil {
 		return InstallInfo{}, err
 	}
-	return InstallInfo{Name: action.Name, Version: action.To}, nil
+	return InstallInfo{Name: action.Name, Version: action.To, Extra: action.Extra}, nil
 }
 
 func (j *Jig) handler(kind Kind) (Handler, error) {

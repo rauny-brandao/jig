@@ -88,6 +88,7 @@ if err := results.Err(); err != nil { … }
 - **`Select`** limits the plan to matching items using `jig.Named("gh", "jq")`,
   `jig.OfKind(jig.KindTool)`, `jig.Not(...)` or any `func(jig.Status) bool` (`nil` means every item).
 - **`Force`** reinstalls items already at the pin and downgrades newer ones to it.
+- **`SkipBlocked`** omits actions whose requirements are unmet instead of scheduling them as blocked.
 - **`Downgrade`** replaces items newer than their pin with the pinned version when matched (`nil`
   leaves newer items alone):
 
@@ -213,6 +214,8 @@ Pass options to `jig.New`:
 - `jig.WithBeforeKind(kind, check)` runs a precondition once before the first action of `kind` in an
   `Apply` (for example, checking that `gh` is authenticated).
 - `jig.WithPostInstall(name, hook)` runs a step after the named tool or extra installs.
+  `InstallInfo.Env` always contains the apply environment; tool hooks also get `Asset` and `Path`,
+  extra hooks get `Extra`.
 - `jig.WithCommandsFromPath()` runs parent tools such as `gh` from `PATH` instead of managed
   binaries, for health checks that inspect what the user's shell runs.
 - `jig.WithParallelism(n)` and `jig.WithTimeouts(probe, mutate)` tune concurrency and command
@@ -221,6 +224,9 @@ Pass options to `jig.New`:
   transient HTTP and network failures; extra installs retry only with a custom `ShouldRetry`.
   Checksum, hook, unsafe archive, unknown-kind and caller-cancellation failures always fail fast.
   Retry progress is reported by `jig.EventRetrying`.
+
+After creating a Jig, `j.PathDirs(m)` lists `Dirs.Bin` and platform-applicable,
+non-symlinked SDK binary directories for `PATH`.
 
 ## License
 

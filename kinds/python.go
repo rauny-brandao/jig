@@ -22,7 +22,7 @@ type UVPython struct{}
 var _uvPythonFields = fields{required: []string{"version"}}
 
 // Kind implements jig.Handler.
-func (UVPython) Kind() jig.Kind { return "uv-python" }
+func (UVPython) Kind() jig.Kind { return manifest.KindUVPython }
 
 // Validate implements jig.Handler.
 func (UVPython) Validate(e manifest.Extra) error { return _uvPythonFields.validate(e) }

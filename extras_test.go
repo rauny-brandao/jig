@@ -432,6 +432,88 @@ func TestApplyDoesNotInstallOnTopOfAFailedRequirement(t *testing.T) {
 	}
 }
 
+func TestPlanSkipBlockedSingleAndTransitive(t *testing.T) {
+	j := newJig(t, jigtest.NewEnv(), _linux)
+
+	unmet := []jig.Status{
+		{Name: "fnm", Kind: jig.KindTool, State: jig.StateUnsupported},
+		{Name: "node", Kind: "runtime", State: jig.StateMissing, Extra: manifest.Extra{Name: "node", Requires: []string{"fnm"}}},
+		{Name: "typescript", Kind: "npm", State: jig.StateMissing, Extra: manifest.Extra{Name: "typescript", Requires: []string{"node"}}},
+		{Name: "eslint", Kind: "npm", State: jig.StateMissing, Extra: manifest.Extra{Name: "eslint", Requires: []string{"typescript"}}},
+		{Name: "standalone", Kind: "npm", State: jig.StateMissing, Extra: manifest.Extra{Name: "standalone"}},
+	}
+	plan := j.Plan(unmet, jig.PlanOptions{SkipBlocked: true})
+	var got []string
+	for _, a := range plan.Actions {
+		got = append(got, a.Name)
+		if a.Blocked != nil {
+			t.Errorf("skipped plan retained blocked action %s", a.Name)
+		}
+	}
+	if !slices.Equal(got, []string{"standalone"}) {
+		t.Errorf("SkipBlocked plan = %v, want only standalone", got)
+	}
+
+	satisfied := []jig.Status{
+		{Name: "fnm", Kind: jig.KindTool, State: jig.StateOK},
+		{Name: "node", Kind: "runtime", State: jig.StateMissing, Extra: manifest.Extra{Name: "node", Requires: []string{"fnm"}}},
+		{Name: "typescript", Kind: "npm", State: jig.StateMissing, Extra: manifest.Extra{Name: "typescript", Requires: []string{"node"}}},
+		{Name: "standalone", Kind: "npm", State: jig.StateMissing, Extra: manifest.Extra{Name: "standalone"}},
+	}
+	plan = j.Plan(satisfied, jig.PlanOptions{SkipBlocked: true})
+	got = nil
+	for _, a := range plan.Actions {
+		got = append(got, a.Name)
+	}
+	if !slices.Equal(got, []string{"node", "typescript", "standalone"}) {
+		t.Errorf("satisfied plan = %v, want node, typescript, standalone", got)
+	}
+}
+
+func TestPlanMissingFNMBlocksNodeAndTypescript(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option())
+	m := extrasManifest(env)
+	stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selectNodeNPM := jig.Named("node", "typescript")
+	blocked := j.Plan(statuses, jig.PlanOptions{Select: selectNodeNPM})
+	if len(blocked.Actions) != 2 {
+		t.Fatalf("blocked plan = %+v, want node and typescript", blocked.Actions)
+	}
+	for _, action := range blocked.Actions {
+		if action.Name != "node" && action.Name != "typescript" {
+			continue
+		}
+		if action.Blocked == nil || !errors.Is(action.Blocked, jig.ErrRequirementMissing) {
+			t.Errorf("%s blocked = %v, want ErrRequirementMissing", action.Name, action.Blocked)
+		}
+	}
+
+	for _, opts := range []jig.PlanOptions{
+		{Select: jig.Named("node", "typescript", "stack"), SkipBlocked: true},
+		{Select: jig.Named("node", "typescript", "stack"), SkipBlocked: true, Force: true},
+		{Select: jig.Named("node", "typescript", "stack"), SkipBlocked: true, Downgrade: jig.Named("node", "typescript")},
+	} {
+		plan := j.Plan(statuses, opts)
+		got := make([]string, len(plan.Actions))
+		for i, action := range plan.Actions {
+			got[i] = action.Name
+			if action.Blocked != nil {
+				t.Errorf("SkipBlocked retained blocked action %s", action.Name)
+			}
+		}
+		if !slices.Equal(got, []string{"stack"}) {
+			t.Errorf("SkipBlocked plan = %v, want only runnable stack", got)
+		}
+	}
+}
+
 func TestApplyFailsBlockedActionsWithoutRunningThem(t *testing.T) {
 	env := jigtest.NewEnv()
 	f := newFakes()
@@ -902,16 +984,25 @@ func TestApplyRemoveNeverRetriesAndPostHookDoesNotRun(t *testing.T) {
 func TestApplyRunsPostInstallHooksForExtras(t *testing.T) {
 	env := jigtest.NewEnv()
 	f := newFakes()
-	var hooked []string
+	var hooked []jig.InstallInfo
 	j := newJig(t, env, _linux, f.option(), jig.WithPostInstall("typescript", func(_ context.Context, in jig.InstallInfo) error {
-		hooked = append(hooked, in.Name+"@"+in.Version)
+		hooked = append(hooked, in)
 		return nil
 	}))
 
 	if results, _ := applyAll(t, j, extrasManifest(env)); results.Err() != nil {
 		t.Fatal(results.Err())
 	}
-	if !slices.Equal(hooked, []string{"typescript@5.0.0"}) {
-		t.Errorf("hooks = %v", hooked)
+	if len(hooked) != 1 {
+		t.Fatalf("hooks = %+v, want 1", hooked)
+	}
+	if hooked[0].Name != "typescript" || hooked[0].Version != "5.0.0" {
+		t.Errorf("hooks = %+v", hooked)
+	}
+	if hooked[0].Extra.Name != "typescript" || hooked[0].Extra.Kind == "" {
+		t.Errorf("extra in hook = %+v", hooked[0].Extra)
+	}
+	if hooked[0].Env.Command("fnm") != filepath.Join(_dirs.Bin, "fnm") {
+		t.Errorf("extra post-install Env.Command(fnm) = %q", hooked[0].Env.Command("fnm"))
 	}
 }

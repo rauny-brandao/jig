@@ -15,6 +15,17 @@ import (
 // items that track a moving source such as a git branch.
 const ReinstallAlways = "always"
 
+// Built-in extra kind names.
+const (
+	KindGhExtension     = "gh-extension"
+	KindGcloudComponent = "gcloud-component"
+	KindUVTool          = "uv-tool"
+	KindUVPython        = "uv-python"
+	KindNodeRuntime     = "node-runtime"
+	KindNPMGlobal       = "npm-global"
+	KindJDK             = "jdk"
+)
+
 // Extra is an item installed through another tool rather than downloaded
 // directly, such as a CLI extension, a language runtime or a global package.
 // Its Kind selects the handler that installs it; fields the handler needs
@@ -62,11 +73,261 @@ func (e Extra) AppliesTo(p Platform) bool {
 
 // Extra returns the extra with the given name.
 func (m *Manifest) Extra(name string) (Extra, bool) {
+	if m == nil {
+		return Extra{}, false
+	}
 	i := slices.IndexFunc(m.Extras, func(e Extra) bool { return e.Name == name })
 	if i < 0 {
 		return Extra{}, false
 	}
 	return m.Extras[i], true
+}
+
+// ExtrasOfKind returns extras whose Kind is in kinds, preserving manifest
+// order. With no kinds, it returns no extras.
+func (m *Manifest) ExtrasOfKind(kinds ...string) []Extra {
+	if m == nil || len(kinds) == 0 {
+		return nil
+	}
+	var extras []Extra
+	for _, e := range m.Extras {
+		if slices.Contains(kinds, e.Kind) {
+			extras = append(extras, cloneExtra(e))
+		}
+	}
+	return extras
+}
+
+// ExtrasWithRequirements returns a new manifest holding the selected extras
+// and every tool and extra they transitively require. Passing no kinds selects
+// every extra (unlike ExtrasOfKind, which returns nil with no kinds). Extras
+// preserve manifest order and the Tools map is initialized even when it is empty.
+func (m *Manifest) ExtrasWithRequirements(kinds ...string) *Manifest {
+	out := &Manifest{Tools: map[string]Tool{}}
+	if m == nil {
+		return out
+	}
+
+	rootKinds := len(kinds) == 0
+	selected := map[string]bool{}
+	var roots []Extra
+	for _, e := range m.Extras {
+		if rootKinds || slices.Contains(kinds, e.Kind) {
+			roots = append(roots, e)
+			selected[e.Name] = true
+		}
+	}
+
+	byName := map[string]Extra{}
+	for _, e := range m.Extras {
+		byName[e.Name] = e
+	}
+	toolsNeeded := map[string]bool{}
+	visited := map[string]bool{}
+	var visit func(string)
+	visit = func(name string) {
+		if visited[name] {
+			return
+		}
+		visited[name] = true
+		if _, ok := m.Tools[name]; ok {
+			toolsNeeded[name] = true
+			return
+		}
+		if e, ok := byName[name]; ok {
+			selected[e.Name] = true
+			for _, req := range e.Requires {
+				visit(req)
+			}
+		}
+	}
+	for _, e := range roots {
+		for _, req := range e.Requires {
+			visit(req)
+		}
+	}
+
+	for name, tool := range m.Tools {
+		if toolsNeeded[name] {
+			out.Tools[name] = cloneTool(tool)
+		}
+	}
+	for _, e := range m.Extras {
+		if selected[e.Name] {
+			out.Extras = append(out.Extras, cloneExtra(e))
+		}
+	}
+	return out
+}
+
+// Prune returns a requirement-closed subset of m. A tool is kept only when
+// keepTool is nil or keepTool(name) reports true. An extra is kept only when
+// keepExtra is nil or keepExtra(e) reports true and all of its requirements
+// remain kept. Iteration reaches a fixed point, so dropped requirements, cyclic
+// requirements, and dangling requirements also drop transitively dependent extras.
+func (m *Manifest) Prune(keepTool func(name string) bool, keepExtra func(Extra) bool) *Manifest {
+	out := &Manifest{Tools: map[string]Tool{}}
+	if m == nil {
+		return out
+	}
+
+	keptTools := map[string]bool{}
+	for name, tool := range m.Tools {
+		if keepTool == nil || keepTool(name) {
+			keptTools[name] = true
+			out.Tools[name] = cloneTool(tool)
+		}
+	}
+
+	eligible := make(map[string]bool, len(m.Extras))
+	for _, e := range m.Extras {
+		eligible[e.Name] = keepExtra == nil || keepExtra(cloneExtra(e))
+	}
+
+	keptExtras := map[string]bool{}
+	for {
+		next := map[string]bool{}
+		for _, e := range m.Extras {
+			keep := eligible[e.Name]
+			for _, req := range e.Requires {
+				if !keptTools[req] && !keptExtras[req] {
+					keep = false
+					break
+				}
+			}
+			if keep {
+				next[e.Name] = true
+			}
+		}
+		changed := len(next) != len(keptExtras)
+		if !changed {
+			for name := range next {
+				if !keptExtras[name] {
+					changed = true
+					break
+				}
+			}
+		}
+		keptExtras = next
+		if !changed {
+			break
+		}
+	}
+
+	for _, e := range m.Extras {
+		if keptExtras[e.Name] {
+			out.Extras = append(out.Extras, cloneExtra(e))
+		}
+	}
+	return out
+}
+
+// Dependents returns extras that directly or transitively require name,
+// preserving manifest order. Cycles are handled safely, and name itself is
+// never reported as a dependent of itself.
+func (m *Manifest) Dependents(name string) []Extra {
+	if m == nil {
+		return nil
+	}
+	byName := make(map[string]Extra, len(m.Extras))
+	for _, e := range m.Extras {
+		byName[e.Name] = e
+	}
+
+	var dependents []Extra
+	for _, e := range m.Extras {
+		if e.Name == name {
+			continue
+		}
+		visited := map[string]bool{}
+		var reaches func(string) bool
+		reaches = func(current string) bool {
+			if visited[current] {
+				return false
+			}
+			visited[current] = true
+			extra, ok := byName[current]
+			if !ok {
+				return false
+			}
+			for _, req := range extra.Requires {
+				if req == name {
+					return true
+				}
+				if reaches(req) {
+					return true
+				}
+			}
+			return false
+		}
+		if reaches(e.Name) {
+			dependents = append(dependents, cloneExtra(e))
+		}
+	}
+	return dependents
+}
+
+// ParentTool returns name itself when it is a tool, or the nearest root tool
+// found in breadth-first requirement order for an extra. It returns false for
+// unknown names and extras with no tool ancestor. When an extra can reach more
+// than one tool, breadth-first order over Requires chooses the nearest tool
+// first (for example, requires: [node, jq] returns jq before fnm).
+func (m *Manifest) ParentTool(name string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if _, ok := m.Tools[name]; ok {
+		return name, true
+	}
+
+	byName := make(map[string]Extra, len(m.Extras))
+	for _, e := range m.Extras {
+		byName[e.Name] = e
+	}
+	extra, ok := byName[name]
+	if !ok {
+		return "", false
+	}
+	queue := slices.Clone(extra.Requires)
+	visited := map[string]bool{}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if visited[current] {
+			continue
+		}
+		visited[current] = true
+		if _, ok := m.Tools[current]; ok {
+			return current, true
+		}
+		if reqExtra, ok := byName[current]; ok {
+			queue = append(queue, reqExtra.Requires...)
+		}
+	}
+	return "", false
+}
+
+func cloneExtra(e Extra) Extra {
+	e.Requires = slices.Clone(e.Requires)
+	e.Platforms = slices.Clone(e.Platforms)
+	e.Params = maps.Clone(e.Params)
+	e.Hooks.PostInstall = slices.Clone(e.Hooks.PostInstall)
+	e.Hooks.PreUninstall = slices.Clone(e.Hooks.PreUninstall)
+	return e
+}
+
+func cloneTool(t Tool) Tool {
+	t.VerifyCommand = slices.Clone(t.VerifyCommand)
+	t.CleanupPaths = slices.Clone(t.CleanupPaths)
+	if t.Platforms != nil {
+		platforms := make(map[string]Asset, len(t.Platforms))
+		for key, asset := range t.Platforms {
+			asset.ExtraBinaries = slices.Clone(asset.ExtraBinaries)
+			platforms[key] = asset
+		}
+		t.Platforms = platforms
+	}
+	return t
 }
 
 // Order returns every tool and extra name so that each item comes after

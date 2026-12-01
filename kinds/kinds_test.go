@@ -1147,6 +1147,17 @@ func TestNPMGlobal(t *testing.T) {
 			t.Errorf("Install() = %v, want a missing runtime error", err)
 		}
 	})
+
+	t.Run("rejects an empty node channel", func(t *testing.T) {
+		emptyNode := extra("node-runtime", "node", map[string]string{})
+		_, env := setup(t, _linux, &manifest.Manifest{Extras: []manifest.Extra{emptyNode, ts}})
+		if _, err := (kinds.NPMGlobal{}).Detect(t.Context(), env, []manifest.Extra{ts}); err == nil || !strings.Contains(err.Error(), "empty channel") {
+			t.Errorf("Detect() = %v, want an empty channel error", err)
+		}
+		if err := (kinds.NPMGlobal{}).Install(t.Context(), env, ts); err == nil || !strings.Contains(err.Error(), "empty channel") {
+			t.Errorf("Install() = %v, want an empty channel error", err)
+		}
+	})
 }
 
 func sha512Integrity(data []byte) string {
@@ -1271,4 +1282,33 @@ func TestJDK(t *testing.T) {
 			t.Errorf("Remove() = %v, want ErrNotInstalled", err)
 		}
 	})
+}
+
+func TestJVMSelector(t *testing.T) {
+	if got := kinds.JVMSelector(manifest.Extra{Name: "temurin:25"}); got != "temurin:25" {
+		t.Errorf("JVMSelector(default) = %q", got)
+	}
+	e := manifest.Extra{Name: "java", Params: map[string]string{"jvm": "temurin:21"}}
+	if got := kinds.JVMSelector(e); got != "temurin:21" {
+		t.Errorf("JVMSelector(override) = %q", got)
+	}
+}
+
+func TestNodeChannel(t *testing.T) {
+	runtime := manifest.Extra{Kind: manifest.KindNodeRuntime, Name: "node", Params: map[string]string{"channel": "lts-latest"}}
+	npm := manifest.Extra{Kind: manifest.KindNPMGlobal, Name: "typescript", Requires: []string{"node"}}
+	m := &manifest.Manifest{Extras: []manifest.Extra{runtime}}
+	if got, err := kinds.NodeChannel(m, npm); err != nil || got != "lts-latest" {
+		t.Errorf("NodeChannel(valid) = %q, %v", got, err)
+	}
+	if _, err := kinds.NodeChannel(nil, npm); err == nil {
+		t.Error("NodeChannel(nil) succeeded")
+	}
+	if _, err := kinds.NodeChannel(&manifest.Manifest{}, npm); err == nil {
+		t.Error("NodeChannel(missing runtime) succeeded")
+	}
+	empty := &manifest.Manifest{Extras: []manifest.Extra{{Kind: manifest.KindNodeRuntime, Name: "node", Params: map[string]string{}}}}
+	if _, err := kinds.NodeChannel(empty, npm); err == nil {
+		t.Error("NodeChannel(empty channel) succeeded")
+	}
 }

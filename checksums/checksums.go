@@ -229,7 +229,7 @@ func parseBaseSnapshot(data []byte) (*baseSnapshot, error) {
 			kind := mapValue(extra, "kind")
 			name := mapValue(extra, "name")
 			version := mapValue(extra, "version")
-			if kind == nil || kind.Value != "npm-global" || name == nil || name.Value == "" || version == nil {
+			if kind == nil || kind.Value != manifest.KindNPMGlobal || name == nil || name.Value == "" || version == nil {
 				continue
 			}
 			integrity := mapValue(extra, "integrity")
@@ -294,52 +294,8 @@ func exactSemver(s string) bool {
 	if s == "" || s != strings.TrimSpace(s) || strings.HasPrefix(s, "v") || strings.Contains(s, "+") {
 		return false
 	}
-	if _, err := version.Parse(s); err != nil {
-		return false
-	}
-
-	core, pre, hasPre := strings.Cut(s, "-")
-	parts := strings.Split(core, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" || len(part) > 1 && part[0] == '0' {
-			return false
-		}
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return false
-			}
-		}
-	}
-	if !hasPre {
-		return true
-	}
-	if pre == "" {
-		return false
-	}
-	for identifier := range strings.SplitSeq(pre, ".") {
-		if identifier == "" {
-			return false
-		}
-		numeric := true
-		for _, r := range identifier {
-			if r < '0' || r > '9' {
-				numeric = false
-				break
-			}
-		}
-		if numeric && len(identifier) > 1 && identifier[0] == '0' {
-			return false
-		}
-		for _, r := range identifier {
-			if r != '-' && (r < '0' || r > '9') && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') {
-				return false
-			}
-		}
-	}
-	return true
+	_, err := version.Parse(s)
+	return err == nil
 }
 
 func collectIntegrityExtras(root *yaml.Node, only []string, base *baseSnapshot) []*integrityJob {
@@ -353,7 +309,7 @@ func collectIntegrityExtras(root *yaml.Node, only []string, base *baseSnapshot) 
 		kind := mapValue(extra, "kind")
 		name := mapValue(extra, "name")
 		version := mapValue(extra, "version")
-		if kind == nil || kind.Value != "npm-global" || name == nil || name.Value == "" || version == nil {
+		if kind == nil || kind.Value != manifest.KindNPMGlobal || name == nil || name.Value == "" || version == nil {
 			continue
 		}
 		if !exactSemver(version.Value) {
@@ -379,7 +335,7 @@ func collectIntegrityExtras(root *yaml.Node, only []string, base *baseSnapshot) 
 			version: version.Value,
 			change: Change{
 				Tool:     name.Value,
-				Platform: "npm-global",
+				Platform: manifest.KindNPMGlobal,
 				URL:      name.Value + "@" + version.Value,
 				Field:    "integrity",
 				Old:      old,

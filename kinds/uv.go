@@ -28,7 +28,7 @@ type UVTool struct{}
 var _uvToolFields = fields{required: []string{"source"}, optional: []string{"version"}, hooks: true}
 
 // Kind implements jig.Handler.
-func (UVTool) Kind() jig.Kind { return "uv-tool" }
+func (UVTool) Kind() jig.Kind { return manifest.KindUVTool }
 
 // Validate implements jig.Handler.
 func (UVTool) Validate(e manifest.Extra) error { return _uvToolFields.validate(e) }

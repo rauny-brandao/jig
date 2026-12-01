@@ -26,25 +26,97 @@ type Version struct {
 	Build string
 }
 
-// Parse parses s as a semantic version. A leading "v" is accepted.
+// Parse parses s as a semantic version. Leading and trailing whitespace and an
+// optional leading "v" are accepted. The version itself must follow strict
+// SemVer 2.0: MAJOR.MINOR.PATCH with no leading zeros on numeric core or
+// pre-release identifiers, and valid [0-9A-Za-z-] dot-separated pre-release
+// and build identifiers.
 func Parse(s string) (Version, error) {
 	rest := strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if rest == "" {
+		return Version{}, fmt.Errorf("parse version %q: invalid semantic version", s)
+	}
+
 	var v Version
-	rest, v.Build, _ = strings.Cut(rest, "+")
-	rest, v.Pre, _ = strings.Cut(rest, "-")
+	if strings.Count(rest, "+") > 1 {
+		return Version{}, fmt.Errorf("parse version %q: invalid build metadata", s)
+	}
+	if corePre, build, hasBuild := strings.Cut(rest, "+"); hasBuild {
+		rest = corePre
+		v.Build = build
+		if build == "" {
+			return Version{}, fmt.Errorf("parse version %q: empty build metadata", s)
+		}
+		for identifier := range strings.SplitSeq(build, ".") {
+			if identifier == "" {
+				return Version{}, fmt.Errorf("parse version %q: empty build identifier", s)
+			}
+			for _, r := range identifier {
+				if !isSemverIdentifierChar(r) {
+					return Version{}, fmt.Errorf("parse version %q: invalid build identifier %q", s, identifier)
+				}
+			}
+		}
+	}
+
+	if core, pre, hasPre := strings.Cut(rest, "-"); hasPre {
+		rest = core
+		v.Pre = pre
+		if pre == "" {
+			return Version{}, fmt.Errorf("parse version %q: empty pre-release", s)
+		}
+		for identifier := range strings.SplitSeq(pre, ".") {
+			if identifier == "" {
+				return Version{}, fmt.Errorf("parse version %q: empty pre-release identifier", s)
+			}
+			for _, r := range identifier {
+				if !isSemverIdentifierChar(r) {
+					return Version{}, fmt.Errorf("parse version %q: invalid pre-release identifier %q", s, identifier)
+				}
+			}
+			if isNumericIdentifier(identifier) && len(identifier) > 1 && identifier[0] == '0' {
+				return Version{}, fmt.Errorf("parse version %q: numeric pre-release identifier %q has a leading zero", s, identifier)
+			}
+		}
+	}
 
 	parts := strings.Split(rest, ".")
 	if len(parts) != 3 {
 		return Version{}, fmt.Errorf("parse version %q: want MAJOR.MINOR.PATCH", s)
 	}
 	for i, field := range []*int{&v.Major, &v.Minor, &v.Patch} {
-		n, err := strconv.Atoi(parts[i])
-		if err != nil || strings.HasPrefix(parts[i], "+") {
-			return Version{}, fmt.Errorf("parse version %q: invalid number %q", s, parts[i])
+		part := parts[i]
+		if part == "" || len(part) > 1 && part[0] == '0' {
+			return Version{}, fmt.Errorf("parse version %q: invalid number %q", s, part)
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return Version{}, fmt.Errorf("parse version %q: invalid number %q", s, part)
+			}
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return Version{}, fmt.Errorf("parse version %q: invalid number %q", s, part)
 		}
 		*field = n
 	}
 	return v, nil
+}
+
+func isSemverIdentifierChar(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r == '-'
+}
+
+func isNumericIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // String formats the version in canonical form, without a leading "v".
@@ -96,18 +168,36 @@ func comparePre(a, b string) int {
 }
 
 func compareIdentifier(a, b string) int {
-	an, aErr := strconv.Atoi(a)
-	bn, bErr := strconv.Atoi(b)
+	aNumeric, bNumeric := isNumericIdentifier(a), isNumericIdentifier(b)
 	switch {
-	case aErr == nil && bErr == nil:
-		return cmp.Compare(an, bn)
-	case aErr == nil:
+	case aNumeric && bNumeric:
+		a = strings.TrimLeft(a, "0")
+		b = strings.TrimLeft(b, "0")
+		if a == "" {
+			a = "0"
+		}
+		if b == "" {
+			b = "0"
+		}
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	case aNumeric:
 		return -1
-	case bErr == nil:
+	case bNumeric:
 		return 1
 	default:
 		return strings.Compare(a, b)
 	}
+}
+
+// AtLeast reports whether have and minimum are parseable semantic versions and
+// have has precedence greater than or equal to minimum.
+func AtLeast(have, minimum string) bool {
+	h, hErr := Parse(have)
+	m, mErr := Parse(minimum)
+	return hErr == nil && mErr == nil && h.Compare(m) >= 0
 }
 
 var _semverInText = regexp.MustCompile(`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?`)
