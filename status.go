@@ -73,6 +73,9 @@ type Status struct {
 	source *manifest.Manifest
 	// viaPath is set for extras checked through tools on PATH.
 	viaPath bool
+	// fromRecord is set by StatusRecorded so Apply never adopts manifest
+	// fields from a record-derived status.
+	fromRecord bool
 }
 
 // Status reports the state of every tool and extra in m: tools by name, then
@@ -104,6 +107,108 @@ func (j *Jig) Status(ctx context.Context, m *manifest.Manifest) ([]Status, error
 	for i, name := range order {
 		statuses[i] = byName[name]
 		statuses[i].source = m
+		statuses[i].viaPath = j.commandsFromPath && statuses[i].Kind != KindTool
+	}
+	return statuses, nil
+}
+
+// StatusRecorded reports the state of every tool and extra strictly from the
+// install record. It returns an error wrapping ErrNoRecord when WithRecord was
+// not used or no record exists yet.
+//
+// The ordering is the same as Status: tools by name, then extras in dependency
+// order. StatusRecorded compares recorded presence, kind, and version against
+// m without probing the filesystem or running handlers or subprocesses. It does
+// not detect out-of-band changes, missing custom handlers, or definition-only
+// changes at the same version; Location and Err are never set.
+//
+// For a recorded extra with an empty version, an unpinned extra is StateOK
+// while a pinned extra is StateOutdated.
+func (j *Jig) StatusRecorded(m *manifest.Manifest) ([]Status, error) {
+	if m == nil {
+		return nil, errors.New("status recorded: manifest is nil")
+	}
+	order, err := m.Order()
+	if err != nil {
+		return nil, fmt.Errorf("status recorded: %w", err)
+	}
+
+	entries, err := j.Record()
+	if err != nil {
+		return nil, fmt.Errorf("status recorded: %w", err)
+	}
+	recorded := make(map[string]RecordEntry, len(entries))
+	for _, entry := range entries {
+		recorded[entry.Name] = entry
+	}
+
+	known := map[string]Status{}
+	toolNames := slices.Sorted(maps.Keys(m.Tools))
+	for _, name := range toolNames {
+		tool := m.Tools[name]
+		s := Status{Name: name, Kind: KindTool, Want: tool.Version, Tool: tool}
+		asset, ok := tool.Asset(j.platform.Key())
+		if !ok {
+			s.State = StateUnsupported
+		} else {
+			s.Asset = asset
+			entry, ok := recorded[name]
+			if !ok || entry.Kind != KindTool {
+				s.State = StateMissing
+			} else {
+				s.Have = entry.Version
+				s.State = compare(entry.Version, tool.Version)
+			}
+		}
+		known[name] = s
+	}
+
+	pending := slices.Clone(m.Extras)
+	for len(pending) > 0 {
+		var level, later []manifest.Extra
+		for _, e := range pending {
+			if requirementsKnown(e, known) {
+				level = append(level, e)
+			} else {
+				later = append(later, e)
+			}
+		}
+		if len(level) == 0 {
+			return nil, errors.New("status recorded: extras have unresolvable requirements")
+		}
+
+		for _, e := range level {
+			s := Status{Name: e.Name, Kind: Kind(e.Kind), Want: e.Param("version"), Extra: e}
+			switch {
+			case !e.AppliesTo(j.platform) || anyRequirementIn(e, known, StateUnsupported):
+				s.State = StateUnsupported
+			case !allRequirementsInstalled(e, known):
+				s.State = StateMissing
+			default:
+				entry, ok := recorded[e.Name]
+				if !ok || entry.Kind != Kind(e.Kind) {
+					s.State = StateMissing
+				} else {
+					s.Have = entry.Version
+					if entry.Version != "" {
+						s.State = compare(entry.Version, s.Want)
+					} else if s.Want == "" {
+						s.State = StateOK
+					} else {
+						s.State = StateOutdated
+					}
+				}
+			}
+			known[e.Name] = s
+		}
+		pending = later
+	}
+
+	statuses := make([]Status, len(order))
+	for i, name := range order {
+		statuses[i] = known[name]
+		statuses[i].source = m
+		statuses[i].fromRecord = true
 		statuses[i].viaPath = j.commandsFromPath && statuses[i].Kind != KindTool
 	}
 	return statuses, nil

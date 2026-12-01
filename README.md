@@ -119,8 +119,11 @@ all, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})   // everything recor
 one, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{Select: jig.Named("jq")})
 ```
 
-`j.Record()` lists the recorded entries. Both `PlanRemoveRecorded` and `Record` return an error
-wrapping `jig.ErrNoRecord` until the first `Apply` writes the record.
+`j.Record()` lists the recorded entries. `j.StatusRecorded(m)` derives status from the record alone,
+with no process or handler probes, and its statuses can be passed to `j.Plan`. `PlanRemoveRecorded`
+uses the same record. `PlanRemoveRecorded`, `Record`, and `StatusRecorded` return an error wrapping
+`jig.ErrNoRecord` until the first `Apply` writes the record. Record read or write failures from
+`Apply` wrap `jig.ErrRecordUpdate`, so callers can tell a record failure apart from context cancellation.
 
 ### Keeping checksums current
 
@@ -147,7 +150,22 @@ env.Fetcher.Serve(url, archiveBytes)
 env.Extractor.Register(archiveBytes, map[string]jigtest.File{"gh_2.1.0/bin/gh": {Data: []byte("bin")}})
 env.Runner.Stub(jig.CommandResult{Stdout: "gh version 2.1.0"}, ghPath, "version")
 
-j, _ := jig.New(env.Deps(), dirs, manifest.Platform{OS: "linux", Arch: "amd64"})
+j, err := jig.New(env.Deps(), dirs, manifest.Platform{OS: "linux", Arch: "amd64"})
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+Use `jigtest.SeedRecord` to populate an install record and `jigtest.ReadRecord` to inspect one in tests:
+
+```go
+if err := jigtest.SeedRecord(env.FS, recordPath, entries); err != nil {
+	log.Fatal(err)
+}
+recorded, err := jigtest.ReadRecord(env.FS, recordPath)
+if err != nil {
+	log.Fatal(err)
+}
 ```
 
 ## Reference
@@ -191,7 +209,7 @@ unknown fields during `Validate`:
 Pass options to `jig.New`:
 
 - `jig.WithHandlers(handlers...)` registers `kinds.Defaults()` or custom `jig.Handler` implementations.
-- `jig.WithRecord(path)` maintains the JSON install record for `PlanRemoveRecorded` and `Record`.
+- `jig.WithRecord(path)` maintains the JSON install record for `StatusRecorded`, `PlanRemoveRecorded`, and `Record`.
 - `jig.WithBeforeKind(kind, check)` runs a precondition once before the first action of `kind` in an
   `Apply` (for example, checking that `gh` is authenticated).
 - `jig.WithPostInstall(name, hook)` runs a step after the named tool or extra installs.
