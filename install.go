@@ -24,54 +24,93 @@ const (
 	_dirPerm    = 0o755
 )
 
+type downloadError struct {
+	err error
+}
+
+func (e *downloadError) Error() string { return e.err.Error() }
+func (e *downloadError) Unwrap() error { return e.err }
+
+type nonDownloadError struct {
+	err error
+}
+
+func (e *nonDownloadError) Error() string { return e.err.Error() }
+func (e *nonDownloadError) Unwrap() error { return e.err }
+
+type invalidManifestSHA256Error struct {
+	err error
+}
+
+func (e *invalidManifestSHA256Error) Error() string { return e.err.Error() }
+func (e *invalidManifestSHA256Error) Unwrap() error { return e.err }
+
+func wrapNonDownloadError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*nonDownloadError](err); ok {
+		return err
+	}
+	return &nonDownloadError{err: err}
+}
+
 func wrapDownloadError(err error) error {
-	if err != nil {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrChecksumMismatch) {
 		msg := err.Error()
 		if strings.HasPrefix(msg, "download ") || strings.HasPrefix(msg, "download:") {
 			return err
 		}
+		return fmt.Errorf("download: %w", err)
 	}
-	return fmt.Errorf("download: %w", err)
+	msg := err.Error()
+	if strings.HasPrefix(msg, "download ") || strings.HasPrefix(msg, "download:") {
+		return &downloadError{err: err}
+	}
+	return &downloadError{err: fmt.Errorf("download: %w", err)}
 }
 
 // installTool downloads, verifies and installs one tool. The download and
 // extraction live in a per-tool cache directory that is removed afterwards,
 // and each binary is written beside its destination and renamed into place,
 // so a failed install never leaves a half-written binary.
-func (j *Jig) installTool(ctx context.Context, action Action) error {
+func (j *Jig) installTool(ctx context.Context, action Action) (InstallInfo, error) {
 	asset := action.Asset
 	if !check.IsSHA256(asset.SHA256) {
-		return fmt.Errorf("sha256 %q in manifest is not 64 lowercase hex characters", asset.SHA256)
+		return InstallInfo{}, &invalidManifestSHA256Error{err: fmt.Errorf("sha256 %q in manifest is not 64 lowercase hex characters", asset.SHA256)}
 	}
 	if err := j.validateSDKLayout(asset); err != nil {
-		return err
+		return InstallInfo{}, wrapNonDownloadError(err)
 	}
 	if asset.ArchiveFormat == manifest.FormatSDK && asset.SymlinkBin {
 		if _, ok := j.deps.FS.(Symlinker); !ok {
-			return errors.New("FormatSDK symlink_bin requires filesystem support for symbolic links (jig.Symlinker)")
+			return InstallInfo{}, wrapNonDownloadError(errors.New("FormatSDK symlink_bin requires filesystem support for symbolic links (jig.Symlinker)"))
 		}
 		if _, err := j.sdkSymlinkTarget(asset); err != nil {
-			return err
+			return InstallInfo{}, wrapNonDownloadError(err)
 		}
 	}
 
 	work := filepath.Join(j.dirs.Cache, action.Name)
 	if err := j.removeIfExists(work); err != nil {
-		return fmt.Errorf("clear cache %s: %w", work, err)
+		return InstallInfo{}, wrapNonDownloadError(fmt.Errorf("clear cache %s: %w", work, err))
 	}
 	for _, dir := range []string{work, j.dirs.Bin} {
 		if err := j.deps.FS.MkdirAll(dir, _dirPerm); err != nil {
-			return fmt.Errorf("create %s: %w", dir, err)
+			return InstallInfo{}, wrapNonDownloadError(fmt.Errorf("create %s: %w", dir, err))
 		}
 	}
 	defer func() { _ = j.removeIfExists(work) }()
 
 	download := filepath.Join(work, "download", downloadName(action.Name, asset.URL))
 	if err := j.deps.FS.MkdirAll(filepath.Dir(download), _dirPerm); err != nil {
-		return fmt.Errorf("create %s: %w", filepath.Dir(download), err)
+		return InstallInfo{}, wrapNonDownloadError(fmt.Errorf("create %s: %w", filepath.Dir(download), err))
 	}
 	if err := j.download(ctx, asset, download); err != nil {
-		return err
+		return InstallInfo{}, err
 	}
 
 	var (
@@ -88,18 +127,12 @@ func (j *Jig) installTool(ctx context.Context, action Action) error {
 		installedPath, err = j.installFromArchive(ctx, asset, download, work)
 	}
 	if err != nil {
-		return err
+		return InstallInfo{}, wrapNonDownloadError(err)
 	}
 
 	j.cleanupHomePaths(action.Tool.CleanupPaths)
 
-	if hook, ok := j.postInstall[action.Name]; ok {
-		info := InstallInfo{Name: action.Name, Version: action.To, Asset: asset, Path: installedPath}
-		if err := hook(ctx, info); err != nil {
-			return fmt.Errorf("post-install hook: %w", err)
-		}
-	}
-	return nil
+	return InstallInfo{Name: action.Name, Version: action.To, Asset: asset, Path: installedPath}, nil
 }
 
 // download fetches the asset to dest and verifies its checksum, streaming
@@ -116,7 +149,7 @@ func (j *Jig) download(ctx context.Context, asset manifest.Asset, dest string) e
 	}
 	data, err := j.deps.FS.ReadFile(dest)
 	if err != nil {
-		return fmt.Errorf("read download: %w", err)
+		return wrapNonDownloadError(fmt.Errorf("read download: %w", err))
 	}
 	if err := fetch.VerifySHA256(data, asset.SHA256); err != nil {
 		_ = j.deps.FS.Remove(dest)

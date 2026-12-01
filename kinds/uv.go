@@ -71,7 +71,7 @@ func (UVTool) Install(ctx context.Context, env jig.Env, e manifest.Extra) error 
 		return nil
 	}
 	if _, err := env.Mutate(ctx, vars, toolExecutable(env, e), e.Hooks.PostInstall...); err != nil {
-		return fmt.Errorf("post_install hook: %w", err)
+		return fmt.Errorf("%w: %w", jig.ErrHook, err)
 	}
 	return nil
 }

@@ -25,6 +25,20 @@ import (
 // checksum.
 var ErrChecksumMismatch = errors.New("checksum mismatch")
 
+// StatusError means an HTTP response had an unexpected status code.
+type StatusError struct {
+	// URL is the requested asset URL.
+	URL string
+	// StatusCode is the HTTP response status code.
+	StatusCode int
+	// Status is the HTTP response status text, such as "503 Service Unavailable".
+	Status string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("download %s: unexpected status %s", e.URL, e.Status)
+}
+
 // Client downloads files over HTTP. The zero value uses http.DefaultClient.
 type Client struct {
 	// HTTP is the client used for requests; nil means http.DefaultClient.
@@ -115,7 +129,7 @@ func (c *Client) stream(ctx context.Context, url string, w io.Writer) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s: unexpected status %s", url, resp.Status)
+		return &StatusError{URL: url, StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		return fmt.Errorf("download %s: %w", url, err)

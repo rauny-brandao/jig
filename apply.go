@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/rauny-brandao/jig/manifest"
 )
@@ -16,8 +17,9 @@ import (
 // EventType says what happened to an action.
 type EventType string
 
-// Event types. Every action emits EventStarted, unless it is blocked or a
-// requirement failed, then exactly one of the others.
+// Event types. Every runnable action emits EventStarted; blocked actions and
+// requirement failures emit no progress before EventFailed. EventRetrying is
+// emitted before a configured retry begins.
 const (
 	// EventStarted is sent when an action begins.
 	EventStarted EventType = "started"
@@ -28,6 +30,10 @@ const (
 	EventSkipped EventType = "skipped"
 	// EventFailed is sent when an action fails; Event.Err says why.
 	EventFailed EventType = "failed"
+	// EventRetrying is sent before an upcoming retry. Attempt is the 1-based
+	// upcoming attempt number, MaxAttempts is the configured maximum, and Err
+	// is the error from the attempt that just failed.
+	EventRetrying EventType = "retrying"
 )
 
 // Event reports progress on one action.
@@ -35,6 +41,9 @@ type Event struct {
 	Type   EventType
 	Action Action
 	Err    error
+	// Attempt and MaxAttempts are set only for EventRetrying.
+	Attempt     int
+	MaxAttempts int
 }
 
 // Result is the outcome of one action. Err is nil when it succeeded or was
@@ -147,8 +156,51 @@ func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Result
 				}
 			}
 
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				results[i].Err = ctxErr
+				return
+			}
 			emit(Event{Type: EventStarted, Action: action})
-			err := j.apply(ctx, env, action)
+
+			attempts := 1
+			if retryable(action) && j.retry.Attempts > 1 {
+				attempts = j.retry.Attempts
+			}
+			var (
+				info InstallInfo
+				err  error
+			)
+			for attempt := 1; attempt <= attempts; attempt++ {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+					break
+				}
+				var attemptInfo InstallInfo
+				attemptInfo, err = j.apply(ctx, env, action)
+				if err == nil {
+					info = attemptInfo
+					break
+				}
+				if attempt >= attempts {
+					break
+				}
+				if !j.retryAllowed(ctx, action, err) {
+					break
+				}
+
+				retryAttempt := attempt + 1
+				emit(Event{
+					Type:        EventRetrying,
+					Action:      action,
+					Err:         err,
+					Attempt:     retryAttempt,
+					MaxAttempts: j.retry.Attempts,
+				})
+				if waitErr := waitRetry(ctx, j.retryDelay(attempt)); waitErr != nil {
+					err = waitErr
+					break
+				}
+			}
 			if errors.Is(err, ErrNotInstalled) {
 				results[i].Skipped = true
 				emit(Event{Type: EventSkipped, Action: action})
@@ -157,6 +209,15 @@ func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Result
 			if err != nil {
 				fail(err)
 				return
+			}
+
+			if action.Op != OpRemove {
+				if hook, ok := j.postInstall[action.Name]; ok {
+					if err := hook(ctx, info); err != nil {
+						fail(fmt.Errorf("%w: %w", ErrHook, err))
+						return
+					}
+				}
 			}
 			emit(Event{Type: EventSucceeded, Action: action})
 		})
@@ -173,16 +234,79 @@ func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Result
 	return results, errors.Join(errs...)
 }
 
-func (j *Jig) apply(ctx context.Context, env Env, action Action) error {
+func retryable(action Action) bool {
+	switch action.Op {
+	case OpInstall, OpUpgrade, OpDowngrade, OpReinstall:
+		return true
+	default:
+		return false
+	}
+}
+
+func (j *Jig) retryAllowed(ctx context.Context, action Action, err error) bool {
+	if ctx.Err() != nil || !retryable(action) || neverRetry(err) {
+		return false
+	}
+	shouldRetry := j.retry.ShouldRetry
+	if shouldRetry == nil {
+		shouldRetry = DefaultShouldRetry
+	}
+	return shouldRetry(action, err)
+}
+
+func (j *Jig) retryDelay(attempt int) time.Duration {
+	base := j.retry.BaseDelay
+	if base <= 0 {
+		return 0
+	}
+	if attempt <= 1 {
+		return base
+	}
+	const maxDuration = time.Duration(1<<63 - 1)
+	shift := attempt - 1
+	if shift >= 63 {
+		return maxDuration
+	}
+	if base > maxDuration>>shift {
+		return maxDuration
+	}
+	return base << shift
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (j *Jig) apply(ctx context.Context, env Env, action Action) (InstallInfo, error) {
 	if action.Op == OpRemove {
 		if action.Kind == KindTool {
-			return j.removeTool(action)
+			return InstallInfo{}, j.removeTool(action)
 		}
 		h, err := j.handler(action.Kind)
 		if err != nil {
-			return err
+			return InstallInfo{}, err
 		}
-		return h.Remove(ctx, env, action.Extra)
+		return InstallInfo{}, h.Remove(ctx, env, action.Extra)
 	}
 
 	if action.Kind == KindTool {
@@ -190,17 +314,12 @@ func (j *Jig) apply(ctx context.Context, env Env, action Action) error {
 	}
 	h, err := j.handler(action.Kind)
 	if err != nil {
-		return err
+		return InstallInfo{}, err
 	}
 	if err := h.Install(ctx, env, action.Extra); err != nil {
-		return err
+		return InstallInfo{}, err
 	}
-	if hook, ok := j.postInstall[action.Name]; ok {
-		if err := hook(ctx, InstallInfo{Name: action.Name, Version: action.To}); err != nil {
-			return fmt.Errorf("post-install hook: %w", err)
-		}
-	}
-	return nil
+	return InstallInfo{Name: action.Name, Version: action.To}, nil
 }
 
 func (j *Jig) handler(kind Kind) (Handler, error) {

@@ -797,6 +797,40 @@ func TestUVTool(t *testing.T) {
 		})
 	}
 
+	t.Run("post_install hook failure is typed and not retried", func(t *testing.T) {
+		fake, _ := setup(t, _linux, nil)
+		fake.Runner.Stub(ok(""), "uv", "tool", "install", "git+https://example.com/app.git", "--reinstall")
+		hookBin := filepath.Join(_dirs.Bin, "app")
+		fake.Runner.Stub(failed("hook broke"), hookBin, "--register")
+
+		j, err := jig.New(fake.Deps(), _dirs, _linux,
+			jig.WithHandlers(kinds.Defaults()...),
+			jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool { return true }}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &manifest.Manifest{Extras: []manifest.Extra{app}}
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		var events []jig.Event
+		results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+		if applyErr != nil {
+			t.Fatal(applyErr)
+		}
+		if err := results.Err(); err == nil || !errors.Is(err, jig.ErrHook) {
+			t.Fatalf("Apply() error = %v, want ErrHook", err)
+		}
+		for _, event := range events {
+			if event.Type == jig.EventRetrying {
+				t.Fatalf("UV post_install hook was retried: %+v", events)
+			}
+		}
+	})
+
 	t.Run("remove survives a failing pre_uninstall hook", func(t *testing.T) {
 		fake, env := setup(t, _linux, nil)
 		fake.Runner.Stub(ok(list), "uv", "tool", "list")

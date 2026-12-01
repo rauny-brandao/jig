@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -251,6 +252,30 @@ func TestNPMIntegrity(t *testing.T) {
 			_, err := client.NPMIntegrity(t.Context(), server.URL, test.pkg, test.version)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("NPMIntegrity() error = %v, want substring %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestDownloadReturnsStatusError(t *testing.T) {
+	for _, statusCode := range []int{http.StatusNotFound, http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			wantStatus := fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(statusCode)
+			}))
+			t.Cleanup(srv.Close)
+
+			err := fetch.New().Download(t.Context(), srv.URL+"/asset", filepath.Join(t.TempDir(), "asset"))
+			var statusErr *fetch.StatusError
+			if !errors.As(err, &statusErr) {
+				t.Fatalf("Download() error = %T %v, want *fetch.StatusError", err, err)
+			}
+			if statusErr.URL != srv.URL+"/asset" || statusErr.StatusCode != statusCode || statusErr.Status != wantStatus {
+				t.Errorf("StatusError = %+v, want URL=%q StatusCode=%d Status=%q", statusErr, srv.URL+"/asset", statusCode, wantStatus)
+			}
+			if got, want := statusErr.Error(), "download "+srv.URL+"/asset: unexpected status "+wantStatus; got != want {
+				t.Errorf("StatusError.Error() = %q, want %q", got, want)
 			}
 		})
 	}

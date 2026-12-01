@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,20 +25,27 @@ import (
 type fakeHandler struct {
 	kind jig.Kind
 
-	mu         sync.Mutex
-	installed  map[string]string // name -> version ("" for unversioned)
-	calls      []string
-	detectErr  error
-	installErr map[string]error
-	validate   func(manifest.Extra) error
-	delay      time.Duration
-	active     int
-	maxActive  int
-	commands   map[string]string
+	mu              sync.Mutex
+	installed       map[string]string // name -> version ("" for unversioned)
+	calls           []string
+	detectErr       error
+	installErr      map[string]error
+	removeErr       map[string]error
+	installCancel   context.CancelFunc
+	installErrSeq   map[string][]error
+	installErrCalls map[string]int
+	validate        func(manifest.Extra) error
+	delay           time.Duration
+	active          int
+	maxActive       int
+	commands        map[string]string
 }
 
 func newFake(kind jig.Kind) *fakeHandler {
-	return &fakeHandler{kind: kind, installed: map[string]string{}, installErr: map[string]error{}, commands: map[string]string{}}
+	return &fakeHandler{
+		kind: kind, installed: map[string]string{}, installErr: map[string]error{}, removeErr: map[string]error{},
+		installErrSeq: map[string][]error{}, installErrCalls: map[string]int{}, commands: map[string]string{},
+	}
 }
 
 func (f *fakeHandler) Kind() jig.Kind { return f.kind }
@@ -73,13 +81,25 @@ func (f *fakeHandler) Detect(_ context.Context, env jig.Env, extras []manifest.E
 func (f *fakeHandler) Install(_ context.Context, _ jig.Env, e manifest.Extra) error {
 	f.enter("install " + e.Name)
 	defer f.leave()
-	if err := f.installErr[e.Name]; err != nil {
-		return err
-	}
 	f.mu.Lock()
-	f.installed[e.Name] = e.Param("version")
+	cancel := f.installCancel
+	seq := f.installErrSeq[e.Name]
+	call := f.installErrCalls[e.Name]
+	var err error
+	if call < len(seq) {
+		err = seq[call]
+		f.installErrCalls[e.Name] = call + 1
+	} else {
+		err = f.installErr[e.Name]
+	}
+	if err == nil {
+		f.installed[e.Name] = e.Param("version")
+	}
 	f.mu.Unlock()
-	return nil
+	if cancel != nil {
+		cancel()
+	}
+	return err
 }
 
 func (f *fakeHandler) Remove(_ context.Context, _ jig.Env, e manifest.Extra) error {
@@ -87,6 +107,9 @@ func (f *fakeHandler) Remove(_ context.Context, _ jig.Env, e manifest.Extra) err
 	defer f.leave()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.removeErr[e.Name]; err != nil {
+		return err
+	}
 	if _, ok := f.installed[e.Name]; !ok {
 		return jig.ErrNotInstalled
 	}
@@ -731,6 +754,148 @@ func TestRemoveToolDeletesSDKDirectory(t *testing.T) {
 	}
 	if env.FS.Exists(j.SDKPath(asset)) {
 		t.Error("SDK directory still exists")
+	}
+}
+
+func TestApplyDoesNotRetryExtraByDefault(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	f.npm.installErr["typescript"] = errors.New("extra install failed")
+	j := newJig(t, env, _linux, f.option(), jig.WithRetry(jig.RetryPolicy{Attempts: 3}))
+	results, _ := applyAll(t, j, extrasManifest(env))
+	if results.Err() == nil {
+		t.Fatal("Apply() succeeded, want extra install error")
+	}
+	count := 0
+	for _, call := range f.npm.Calls() {
+		if call == "install typescript" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("extra install calls = %d, want 1", count)
+	}
+}
+
+func TestApplyRetriesExtraWithCustomPolicy(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	f.npm.installErrSeq["typescript"] = []error{errors.New("transient extra"), nil}
+	j := newJig(t, env, _linux, f.option(), jig.WithRetry(jig.RetryPolicy{
+		Attempts: 3,
+		ShouldRetry: func(action jig.Action, err error) bool {
+			return action.Kind == "npm" && err != nil
+		},
+	}))
+	results, events := applyAll(t, j, extrasManifest(env))
+	if results.Err() != nil {
+		t.Fatal(results.Err())
+	}
+	count := 0
+	for _, call := range f.npm.Calls() {
+		if call == "install typescript" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("extra install calls = %d, want 2", count)
+	}
+	foundRetry := false
+	for _, event := range events {
+		if event == "retrying typescript" {
+			foundRetry = true
+		}
+	}
+	if !foundRetry {
+		t.Errorf("events = %v, want retrying typescript", events)
+	}
+}
+
+func TestApplyExtraPostInstallHookFailureIsNotRetried(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(),
+		jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool { return true }}),
+		jig.WithPostInstall("typescript", func(context.Context, jig.InstallInfo) error {
+			return errors.New("extra hook broke")
+		}),
+	)
+	results, events := applyAll(t, j, extrasManifest(env))
+	if err := results.Err(); err == nil || !errors.Is(err, jig.ErrHook) {
+		t.Fatalf("Apply() error = %v, want ErrHook", err)
+	}
+	for _, event := range events {
+		if strings.HasPrefix(event, "retrying ") {
+			t.Fatalf("hook failure was retried: %v", events)
+		}
+	}
+}
+
+func TestApplyCancellationAfterSuccessfulExtraInstallStillSucceeds(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	ctx, cancel := context.WithCancel(t.Context())
+	f.npm.installCancel = cancel
+	j := newJig(t, env, _linux, f.option(), jig.WithPostInstall("typescript", func(context.Context, jig.InstallInfo) error { return nil }))
+
+	m := &manifest.Manifest{Extras: []manifest.Extra{{Kind: "npm", Name: "typescript", Params: map[string]string{"version": "5.0.0"}}}}
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []jig.Event
+	results, applyErr := j.Apply(ctx, j.Plan(statuses, jig.PlanOptions{}), func(e jig.Event) { events = append(events, e) })
+	if !errors.Is(applyErr, context.Canceled) {
+		t.Fatalf("Apply() error = %v, want context.Canceled", applyErr)
+	}
+	if results.Err() != nil {
+		t.Fatalf("result error = %v, want success", results.Err())
+	}
+	if len(events) != 2 || events[0].Type != jig.EventStarted || events[1].Type != jig.EventSucceeded {
+		t.Errorf("events = %+v, want started/succeeded", events)
+	}
+}
+
+func TestApplyRemoveNeverRetriesAndPostHookDoesNotRun(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	f.npm.installed["typescript"] = "5.0.0"
+	f.npm.removeErr["typescript"] = errors.New("remove extra failed")
+	var hooks atomic.Int32
+	var callbackCalls atomic.Int32
+	j := newJig(t, env, _linux, f.option(),
+		jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool {
+			callbackCalls.Add(1)
+			return true
+		}}),
+		jig.WithPostInstall("typescript", func(context.Context, jig.InstallInfo) error { hooks.Add(1); return nil }),
+	)
+	plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpRemove, Name: "typescript", Kind: jig.Kind("npm"), Extra: manifest.Extra{Kind: "npm", Name: "typescript", Params: map[string]string{"version": "5.0.0"}}}}}
+	var events []jig.Event
+	results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+	if applyErr != nil {
+		t.Fatal(applyErr)
+	}
+	if results.Err() == nil || !strings.Contains(results.Err().Error(), "remove extra failed") {
+		t.Fatalf("Apply() results error = %v, want remove extra failed", results.Err())
+	}
+	if hooks.Load() != 0 {
+		t.Errorf("post-install hooks = %d, want 0", hooks.Load())
+	}
+	if callbackCalls.Load() != 0 {
+		t.Errorf("ShouldRetry calls = %d, want 0", callbackCalls.Load())
+	}
+	var retries, failures int
+	for _, event := range events {
+		if event.Type == jig.EventRetrying {
+			retries++
+		}
+		if event.Type == jig.EventFailed {
+			failures++
+		}
+	}
+	if retries != 0 || failures != 1 {
+		t.Errorf("events retries/failures = %d/%d, want 0/1; %+v", retries, failures, events)
 	}
 }
 
