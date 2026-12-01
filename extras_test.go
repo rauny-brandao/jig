@@ -667,6 +667,51 @@ func TestRemoveWaitsForDependents(t *testing.T) {
 	}
 }
 
+func TestRemoveToolDeletesSDKDirectoryAndBinSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	tool := sdkTool(env, "2.0.0")
+	asset, _ := tool.Asset(_linux.Key())
+	asset.InstallDir = "sdk"
+	asset.SymlinkBin = true
+	tool.Platforms["linux_amd64"] = asset
+
+	dest := j.SDKPath(asset)
+	if err := env.FS.MkdirAll(filepath.Join(dest, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dest, "bin", asset.BinaryName)
+	env.FS.Seed(target, []byte("sdk 2.0.0"), 0o755)
+	binLink := filepath.Join(_dirs.Bin, asset.BinaryName)
+	if err := env.FS.Symlink(target, binLink); err != nil {
+		t.Fatal(err)
+	}
+
+	m := manifestOf(map[string]manifest.Tool{"sdk": tool})
+	env.Runner.Stub(jig.CommandResult{Stdout: "sdk version 2.0.0"}, binLink, "--version")
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := j.Apply(t.Context(), j.PlanRemove(statuses, jig.RemoveOptions{}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := results.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if env.FS.Exists(dest) {
+		t.Error("SDK directory still exists")
+	}
+	if env.FS.Exists(binLink) {
+		t.Error("bin symlink still exists")
+	}
+}
+
 func TestRemoveToolDeletesSDKDirectory(t *testing.T) {
 	env := jigtest.NewEnv()
 	j := newJig(t, env, _linux)

@@ -43,6 +43,17 @@ func (j *Jig) installTool(ctx context.Context, action Action) error {
 	if !check.IsSHA256(asset.SHA256) {
 		return fmt.Errorf("sha256 %q in manifest is not 64 lowercase hex characters", asset.SHA256)
 	}
+	if err := j.validateSDKLayout(asset); err != nil {
+		return err
+	}
+	if asset.ArchiveFormat == manifest.FormatSDK && asset.SymlinkBin {
+		if _, ok := j.deps.FS.(Symlinker); !ok {
+			return errors.New("FormatSDK symlink_bin requires filesystem support for symbolic links (jig.Symlinker)")
+		}
+		if _, err := j.sdkSymlinkTarget(asset); err != nil {
+			return err
+		}
+	}
 
 	work := filepath.Join(j.dirs.Cache, action.Name)
 	if err := j.removeIfExists(work); err != nil {
@@ -134,9 +145,8 @@ func (j *Jig) installFromArchive(ctx context.Context, asset manifest.Asset, arch
 	return binary, nil
 }
 
-// installSDK moves the archive's SDK directory to Base/<sdk_dir>, replacing
-// any previous copy only once the new one is ready and restoring it if the
-// move fails.
+// installSDK stages the archive's SDK directory beside its destination,
+// replacing a previous copy atomically and restoring it if a swap fails.
 func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string, error) {
 	extracted := filepath.Join(work, "extract")
 	if _, err := j.deps.Extractor.Extract(archivePath, sdkArchiveFormat(asset.URL), extracted); err != nil {
@@ -147,30 +157,95 @@ func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string
 		return "", fmt.Errorf("archive has no %q directory", asset.SDKDir)
 	}
 
+	if asset.SymlinkBin || asset.BinaryPath != "" {
+		relBin := j.sdkRelBinaryPath(asset)
+		binary := filepath.Join(src, relBin)
+		if !j.deps.FS.Exists(binary) {
+			return "", fmt.Errorf("archive SDK %q has no executable %q", asset.SDKDir, filepath.ToSlash(relBin))
+		}
+	}
+
+	var symlinker Symlinker
+	if asset.SymlinkBin {
+		symlinker, _ = j.deps.FS.(Symlinker)
+	}
+
 	dest := j.SDKPath(asset)
+	staging := dest + ".jig-new"
+	if err := j.removeIfExists(staging); err != nil {
+		return "", fmt.Errorf("clear %s: %w", staging, err)
+	}
 	if err := j.deps.FS.MkdirAll(filepath.Dir(dest), _dirPerm); err != nil {
 		return "", fmt.Errorf("create %s: %w", filepath.Dir(dest), err)
 	}
+	if err := j.deps.FS.Rename(src, staging); err != nil {
+		return "", fmt.Errorf("stage %s beside destination: %w", asset.SDKDir, err)
+	}
+
 	backup := dest + ".jig-old"
 	if err := j.removeIfExists(backup); err != nil {
+		_ = j.removeIfExists(staging)
 		return "", fmt.Errorf("clear %s: %w", backup, err)
 	}
 	hadPrevious := j.deps.FS.Exists(dest)
 	if hadPrevious {
 		if err := j.deps.FS.Rename(dest, backup); err != nil {
+			_ = j.removeIfExists(staging)
 			return "", fmt.Errorf("move previous %s aside: %w", dest, err)
 		}
 	}
-	if err := j.deps.FS.Rename(src, dest); err != nil {
+	if err := j.deps.FS.Rename(staging, dest); err != nil {
+		var restoreErr error
 		if hadPrevious {
-			if restoreErr := j.deps.FS.Rename(backup, dest); restoreErr != nil {
-				err = errors.Join(err, fmt.Errorf("restore previous %s: %w", dest, restoreErr))
-			}
+			restoreErr = j.deps.FS.Rename(backup, dest)
+		}
+		_ = j.removeIfExists(staging)
+		if restoreErr != nil {
+			err = errors.Join(err, fmt.Errorf("restore previous %s: %w", dest, restoreErr))
 		}
 		return "", fmt.Errorf("move %s into place: %w", asset.SDKDir, err)
 	}
-	_ = j.deps.FS.Remove(backup)
+
+	if asset.SymlinkBin {
+		binLink := filepath.Join(j.dirs.Bin, asset.BinaryName)
+		tmpLink := binLink + ".jig-new"
+		if err := j.removeIfExists(tmpLink); err != nil {
+			rollbackErr := j.rollbackSDK(dest, backup, hadPrevious)
+			return "", errors.Join(fmt.Errorf("clear %s: %w", tmpLink, err), rollbackErr)
+		}
+		targetBin, err := j.sdkSymlinkTarget(asset)
+		if err != nil {
+			rollbackErr := j.rollbackSDK(dest, backup, hadPrevious)
+			return "", errors.Join(err, rollbackErr)
+		}
+		if err := symlinker.Symlink(targetBin, tmpLink); err != nil {
+			_ = j.removeIfExists(tmpLink)
+			rollbackErr := j.rollbackSDK(dest, backup, hadPrevious)
+			return "", errors.Join(fmt.Errorf("create symlink %s: %w", tmpLink, err), rollbackErr)
+		}
+		if err := j.deps.FS.Rename(tmpLink, binLink); err != nil {
+			_ = j.removeIfExists(tmpLink)
+			rollbackErr := j.rollbackSDK(dest, backup, hadPrevious)
+			return "", errors.Join(fmt.Errorf("install symlink %s: %w", binLink, err), rollbackErr)
+		}
+	}
+
+	_ = j.removeIfExists(backup)
 	return dest, nil
+}
+
+// rollbackSDK restores the previous SDK after a symlink operation fails.
+func (j *Jig) rollbackSDK(dest, backup string, hadPrevious bool) error {
+	var errs []error
+	if err := j.removeIfExists(dest); err != nil {
+		errs = append(errs, fmt.Errorf("remove failed SDK %s: %w", dest, err))
+	}
+	if hadPrevious {
+		if err := j.deps.FS.Rename(backup, dest); err != nil {
+			errs = append(errs, fmt.Errorf("restore previous %s: %w", dest, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // removeIfExists removes path when it exists. Checking first keeps jig

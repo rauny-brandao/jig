@@ -75,6 +75,138 @@ func TestFSRenameReplacesFilesButNotDirectories(t *testing.T) {
 	}
 }
 
+func TestFSSymlinks(t *testing.T) {
+	fsys := jigtest.NewFS()
+	fsys.Seed(p("/target/data"), []byte("through link"), 0o644)
+	if err := fsys.MkdirAll(p("/links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("../target/data"), p("/links/data")); err != nil {
+		t.Fatal(err)
+	}
+	if target, ok := fsys.Link(p("/links/data")); !ok || target != p("../target/data") {
+		t.Errorf("Link() = %q, %v", target, ok)
+	}
+	if !fsys.Exists(p("/links/data")) {
+		t.Fatal("Exists() = false for symlink")
+	}
+	if fsys.IsDir(p("/links/data")) {
+		t.Fatal("IsDir() = true for symlink")
+	}
+	if data, err := fsys.ReadFile(p("/links/data")); err != nil || string(data) != "through link" {
+		t.Fatalf("ReadFile(symlink) = %q, %v", data, err)
+	}
+
+	broken := p("/links/broken")
+	if err := fsys.Symlink(p("../missing"), broken); err != nil {
+		t.Fatal(err)
+	}
+	if !fsys.Exists(broken) {
+		t.Fatal("Exists() = false for broken symlink")
+	}
+	if _, err := fsys.ReadFile(broken); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("ReadFile(broken symlink) = %v, want ErrNotExist", err)
+	}
+	if err := fsys.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	if fsys.Exists(broken) {
+		t.Fatal("broken symlink still exists after Remove")
+	}
+}
+
+func TestFSRenameMovesSymlinksWithoutFollowingThem(t *testing.T) {
+	fsys := jigtest.NewFS()
+	fsys.Seed(p("/target"), []byte("target"), 0o644)
+	if err := fsys.MkdirAll(p("/links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("../target"), p("/links/a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Rename(p("/links/a"), p("/links/b")); err != nil {
+		t.Fatal(err)
+	}
+	if fsys.Exists(p("/links/a")) {
+		t.Fatal("old symlink still exists")
+	}
+	if target, ok := fsys.Link(p("/links/b")); !ok || target != p("../target") {
+		t.Errorf("moved Link() = %q, %v", target, ok)
+	}
+	if err := fsys.Remove(p("/links/b")); err != nil {
+		t.Fatal(err)
+	}
+	if !fsys.Exists(p("/target")) {
+		t.Fatal("Remove moved symlink removed its target")
+	}
+}
+
+func TestFSEmptyFileThroughSymlinkedParentExists(t *testing.T) {
+	fsys := jigtest.NewFS()
+	if err := fsys.MkdirAll(p("/real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fsys.Seed(p("/real/empty"), nil, 0o644)
+	if err := fsys.MkdirAll(p("/links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("../real"), p("/links/real")); err != nil {
+		t.Fatal(err)
+	}
+	if !fsys.Exists(p("/links/real/empty")) {
+		t.Fatal("empty file through symlinked parent does not exist")
+	}
+}
+
+func TestFSSameSymlinkTraversedTwiceIsNotAFalseCycle(t *testing.T) {
+	fsys := jigtest.NewFS()
+	fsys.Seed(p("/target/file"), []byte("ok"), 0o644)
+	if err := fsys.MkdirAll(p("/links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("../target"), p("/links/dir")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := fsys.ReadFile(p("/links/dir/../dir/../dir/file")); err != nil || string(data) != "ok" {
+		t.Fatalf("ReadFile() = %q, %v", data, err)
+	}
+}
+
+func TestFSIsDirSymlinkToDirThroughSymlinkedParentIsFalse(t *testing.T) {
+	fsys := jigtest.NewFS()
+	if err := fsys.MkdirAll(p("/real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.MkdirAll(p("/links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.MkdirAll(p("/real/target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("target"), p("/real/link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("../real"), p("/links/real")); err != nil {
+		t.Fatal(err)
+	}
+	if fsys.IsDir(p("/links/real/link")) {
+		t.Fatal("symlink to directory reported as directory")
+	}
+}
+
+func TestFSMkdirAllDanglingSymlinkReturnsExist(t *testing.T) {
+	fsys := jigtest.NewFS()
+	if err := fsys.MkdirAll(p("/links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(p("../missing"), p("/links/dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.MkdirAll(p("/links/dangling"), 0o755); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("MkdirAll(dangling) = %v, want ErrExist", err)
+	}
+}
+
 func TestFSRemoveIsRecursiveAndToleratesMissingPaths(t *testing.T) {
 	fsys := jigtest.NewFS()
 	fsys.Seed(p("/dir/sub/file"), []byte("x"), 0)

@@ -211,6 +211,38 @@ func TestStatusDoesNotRunMissingBinaries(t *testing.T) {
 	}
 }
 
+func TestSDKAndBinaryPathsForRelocatableAssets(t *testing.T) {
+	j := newJig(t, jigtest.NewEnv(), _linux)
+
+	classic := manifest.Asset{ArchiveFormat: manifest.FormatSDK, BinaryName: "sdk", SDKDir: "my-sdk"}
+	if got := j.SDKPath(classic); got != filepath.Join(_dirs.Base, "my-sdk") {
+		t.Errorf("classic SDKPath = %q", got)
+	}
+	if got := j.BinaryPath(classic); got != filepath.Join(_dirs.Base, "my-sdk", "bin", "sdk") {
+		t.Errorf("classic BinaryPath = %q", got)
+	}
+
+	relocatable := manifest.Asset{
+		ArchiveFormat: manifest.FormatSDK,
+		BinaryName:    "vmtool",
+		SDKDir:        "vmtool-sdk-{version}",
+		InstallDir:    "vmtool",
+		BinaryPath:    "runtime/bin/vmtool",
+	}
+	if got := j.SDKPath(relocatable); got != filepath.Join(_dirs.Base, "vmtool") {
+		t.Errorf("relocatable SDKPath = %q", got)
+	}
+	if got := j.BinaryPath(relocatable); got != filepath.Join(_dirs.Base, "vmtool", "runtime", "bin", "vmtool") {
+		t.Errorf("relocatable BinaryPath = %q", got)
+	}
+
+	symlink := relocatable
+	symlink.SymlinkBin = true
+	if got := j.BinaryPath(symlink); got != filepath.Join(_dirs.Bin, "vmtool") {
+		t.Errorf("symlink BinaryPath = %q", got)
+	}
+}
+
 func TestStatusChecksTheSDKBinary(t *testing.T) {
 	env := jigtest.NewEnv()
 	j := newJig(t, env, _linux)
@@ -460,6 +492,123 @@ func sdkTool(env *jigtest.Env, ver string) manifest.Tool {
 	}
 }
 
+func TestApplyInstallsRelocatableSDKWithBinSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	body := []byte("relocatable sdk archive")
+	url := "https://example.com/vmtool-{version}.zip"
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"vmtool-sdk/runtime/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+		"vmtool-sdk/lib/core":           {Data: []byte("core 2.0.0")},
+	})
+	tool := manifest.Tool{
+		Version: "2.0.0",
+		Platforms: map[string]manifest.Asset{
+			"linux_amd64": {
+				URL:           url,
+				ArchiveFormat: manifest.FormatSDK,
+				BinaryName:    "vmtool",
+				SDKDir:        "vmtool-sdk",
+				InstallDir:    "vmtool",
+				BinaryPath:    "runtime/bin/vmtool",
+				SymlinkBin:    true,
+				SHA256:        digest(body),
+			},
+		},
+		VerifyCommand: []string{"vmtool", "--version"},
+		VerifyPattern: "vmtool {version}",
+	}
+	asset, _ := tool.Asset(_linux.Key())
+
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+	if got := j.SDKPath(asset); got != filepath.Join(_dirs.Base, "vmtool") {
+		t.Errorf("SDKPath = %q", got)
+	}
+	wantTarget := filepath.Join(j.SDKPath(asset), filepath.FromSlash(asset.BinaryPath))
+	if target, ok := env.FS.Link(filepath.Join(_dirs.Bin, "vmtool")); !ok {
+		t.Fatal("bin symlink was not created")
+	} else if target != wantTarget {
+		t.Errorf("symlink target = %q, want %q", target, wantTarget)
+	}
+	if data, err := env.FS.ReadFile(filepath.Join(_dirs.Bin, "vmtool")); err != nil || string(data) != "vmtool 2.0.0" {
+		t.Fatalf("ReadFile(bin symlink) = %q, %v", data, err)
+	}
+
+	env.Runner.Stub(jig.CommandResult{Stdout: "vmtool 2.0.0"}, j.BinaryPath(asset), "--version")
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statuses[0].State != jig.StateOK {
+		t.Errorf("status = %s, want ok", statuses[0].State)
+	}
+
+	if err := env.FS.Remove(filepath.Join(_dirs.Bin, "vmtool")); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err = j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statuses[0].State != jig.StateMissing {
+		t.Errorf("status with missing symlink = %s, want missing", statuses[0].State)
+	}
+}
+
+func TestApplyUpgradesRelocatableSDKReplacingDirectoryAndSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	bodyV1 := []byte("vmtool sdk v1")
+	bodyV2 := []byte("vmtool sdk v2")
+	env.Fetcher.Serve("https://example.com/vmtool-1.0.0.zip", bodyV1)
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", bodyV2)
+	env.Extractor.Register(bodyV1, map[string]jigtest.File{
+		"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 1.0.0"), Mode: 0o755},
+	})
+	env.Extractor.Register(bodyV2, map[string]jigtest.File{
+		"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+		"vmtool-sdk/lib/core":   {Data: []byte("core 2.0.0")},
+	})
+
+	asset1 := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", SymlinkBin: true, SHA256: digest(bodyV1)}
+	asset2 := asset1
+	asset2.SHA256 = digest(bodyV2)
+	tool1 := manifest.Tool{Version: "1.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset1}, VerifyCommand: []string{"vmtool", "--version"}, VerifyPattern: "vmtool {version}"}
+	tool2 := tool1
+	tool2.Version = "2.0.0"
+	tool2.Platforms = map[string]manifest.Asset{"linux_amd64": asset2}
+
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"vmtool": tool1}))
+	if err := results.Err(); err != nil {
+		t.Fatal(err)
+	}
+	oldLink, _ := env.FS.Link(filepath.Join(_dirs.Bin, "vmtool"))
+
+	results, _ = install(t, j, manifestOf(map[string]manifest.Tool{"vmtool": tool2}))
+	if err := results.Err(); err != nil {
+		t.Fatal(err)
+	}
+	newLink, ok := env.FS.Link(filepath.Join(_dirs.Bin, "vmtool"))
+	if !ok {
+		t.Fatal("new bin symlink missing")
+	}
+	wantLink := filepath.Join(_dirs.Base, "vmtool", "bin", "vmtool")
+	if oldLink != wantLink || newLink != wantLink {
+		t.Errorf("symlink targets = old %q, new %q, want %q", oldLink, newLink, wantLink)
+	}
+	if data, err := env.FS.ReadFile(filepath.Join(_dirs.Bin, "vmtool")); err != nil || string(data) != "vmtool 2.0.0" {
+		t.Fatalf("ReadFile(upgraded symlink) = %q, %v", data, err)
+	}
+	dest := filepath.Join(_dirs.Base, "vmtool")
+	if env.FS.Exists(dest+".jig-new") || env.FS.Exists(dest+".jig-old") {
+		t.Fatal("SDK staging leftovers remain after upgrade")
+	}
+}
+
 func TestApplyInstallsAndReplacesAnSDK(t *testing.T) {
 	env := jigtest.NewEnv()
 	var hooked []jig.InstallInfo
@@ -479,8 +628,8 @@ func TestApplyInstallsAndReplacesAnSDK(t *testing.T) {
 	if got := env.FS.Files(sdkDir); !slices.Equal(got, want) {
 		t.Errorf("SDK files = %v, want %v", got, want)
 	}
-	if env.FS.Exists(sdkDir + ".jig-old") {
-		t.Error("backup of the previous SDK was not removed")
+	if env.FS.Exists(sdkDir+".jig-new") || env.FS.Exists(sdkDir+".jig-old") {
+		t.Error("SDK staging leftovers remain after install")
 	}
 	if calls := env.Extractor.Calls(); len(calls) != 1 || calls[0].Format != "zip" {
 		t.Errorf("extractor calls = %+v, want one zip extraction", calls)
@@ -909,6 +1058,247 @@ func eventTypes(events []jig.Event) []string {
 	return types
 }
 
+type renameFailFS struct {
+	*jigtest.FS
+	fail  func(oldpath, newpath string) bool
+	err   error
+	calls [][2]string
+}
+
+func (f *renameFailFS) Rename(oldpath, newpath string) error {
+	f.calls = append(f.calls, [2]string{oldpath, newpath})
+	if f.fail(oldpath, newpath) {
+		return f.err
+	}
+	return f.FS.Rename(oldpath, newpath)
+}
+
+type symlinkFailFS struct {
+	*jigtest.FS
+	err error
+}
+
+func (f *symlinkFailFS) Symlink(_, _ string) error {
+	return f.err
+}
+
+type noSymlinkerFS struct {
+	jig.FS
+}
+
+func TestSDKRollbackStagesBeforeTouchingPreviousDest(t *testing.T) {
+	tests := []struct {
+		name string
+		make func(*jigtest.Env) jig.Deps
+		fail func(string, string) bool
+		want string
+	}{
+		{
+			name: "staging rename failure",
+			make: func(env *jigtest.Env) jig.Deps {
+				deps := env.Deps()
+				return deps
+			},
+			fail: func(_, newpath string) bool { return strings.HasSuffix(newpath, ".jig-new") },
+			want: "stage",
+		},
+		{
+			name: "swap rename failure",
+			make: func(env *jigtest.Env) jig.Deps {
+				deps := env.Deps()
+				return deps
+			},
+			fail: func(oldpath, newpath string) bool {
+				return strings.HasSuffix(oldpath, ".jig-new") && strings.HasSuffix(newpath, string(filepath.Separator)+"vmtool")
+			},
+			want: "move",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("relocatable rollback")
+			env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+			env.Extractor.Register(body, map[string]jigtest.File{
+				"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+			})
+			asset := manifest.Asset{
+				URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK,
+				BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool",
+				BinaryPath: "bin/vmtool", SymlinkBin: true, SHA256: digest(body),
+			}
+			tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}, VerifyPattern: "vmtool {version}"}
+			m := manifestOf(map[string]manifest.Tool{"vmtool": tool})
+
+			dest := filepath.Join(_dirs.Base, "vmtool")
+			oldTarget := filepath.Join(dest, "bin", "vmtool")
+			env.FS.Seed(oldTarget, []byte("previous"), 0o755)
+			if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			binLink := filepath.Join(_dirs.Bin, "vmtool")
+			if err := env.FS.Symlink(oldTarget, binLink); err != nil {
+				t.Fatal(err)
+			}
+
+			deps := tt.make(env)
+			failing := &renameFailFS{FS: env.FS, fail: tt.fail, err: errors.New("simulated rename failure")}
+			deps.FS = failing
+			j, err := jig.New(deps, _dirs, _linux)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			statuses, err := j.Status(t.Context(), m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+			if err == nil && results.Err() == nil {
+				t.Fatal("Apply() succeeded, want rollback failure")
+			}
+			if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, tt.want) {
+				t.Errorf("Apply() errors = %v, want %q", errText, tt.want)
+			}
+			assertBinary(t, env, oldTarget, "previous")
+			if tt.want == "stage" {
+				for _, call := range failing.calls {
+					if call[1] == dest {
+						t.Errorf("staging rename touched existing destination: %v", failing.calls)
+					}
+				}
+			}
+			if env.FS.Exists(dest+".jig-new") || env.FS.Exists(dest+".jig-old") {
+				t.Errorf("SDK staging leftovers remain after %s", tt.name)
+			}
+			if target, ok := env.FS.Link(binLink); !ok || target != oldTarget {
+				t.Errorf("bin link after failure = %q, %v; want %q", target, ok, oldTarget)
+			}
+		})
+	}
+}
+
+func TestSDKSymlinkFailuresRollBackDestAndKeepPreviousLink(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		make func(*jigtest.Env, string) jig.Deps
+		want string
+	}{
+		{
+			name: "symlink creation failure",
+			make: func(env *jigtest.Env, _ string) jig.Deps {
+				deps := env.Deps()
+				deps.FS = &symlinkFailFS{FS: env.FS, err: errors.New("simulated symlink failure")}
+				return deps
+			},
+			want: "create symlink",
+		},
+		{
+			name: "symlink rename failure",
+			make: func(env *jigtest.Env, binLink string) jig.Deps {
+				deps := env.Deps()
+				deps.FS = &renameFailFS{FS: env.FS, err: errors.New("simulated symlink rename failure"), fail: func(_ string, newpath string) bool {
+					return newpath == binLink
+				}}
+				return deps
+			},
+			want: "install symlink",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("symlink rollback")
+			env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+			env.Extractor.Register(body, map[string]jigtest.File{
+				"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+			})
+			asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", BinaryPath: "bin/vmtool", SymlinkBin: true, SHA256: digest(body)}
+			tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}, VerifyPattern: "vmtool {version}"}
+			m := manifestOf(map[string]manifest.Tool{"vmtool": tool})
+
+			dest := filepath.Join(_dirs.Base, "vmtool")
+			oldTarget := filepath.Join(dest, "bin", "vmtool")
+			env.FS.Seed(oldTarget, []byte("previous"), 0o755)
+			binLink := filepath.Join(_dirs.Bin, "vmtool")
+			if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.FS.Symlink(oldTarget, binLink); err != nil {
+				t.Fatal(err)
+			}
+
+			deps := tt.make(env, binLink)
+			j, err := jig.New(deps, _dirs, _linux)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statuses, err := j.Status(t.Context(), m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+			if err == nil && results.Err() == nil {
+				t.Fatal("Apply() succeeded, want symlink rollback")
+			}
+			if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, tt.want) {
+				t.Errorf("Apply() errors = %v, want %q", errText, tt.want)
+			}
+			assertBinary(t, env, oldTarget, "previous")
+			if target, ok := env.FS.Link(binLink); !ok || target != oldTarget {
+				t.Errorf("bin link after failure = %q, %v; want %q", target, ok, oldTarget)
+			}
+		})
+	}
+}
+
+func TestSDKRequiresSymlinkerBeforeTouchingDest(t *testing.T) {
+	env := jigtest.NewEnv()
+	body := []byte("no symlinker")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+	})
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", BinaryPath: "bin/vmtool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}, VerifyPattern: "vmtool {version}"}
+
+	dest := filepath.Join(_dirs.Base, "vmtool")
+	oldTarget := filepath.Join(dest, "bin", "vmtool")
+	env.FS.Seed(oldTarget, []byte("previous"), 0o755)
+	binLink := filepath.Join(_dirs.Bin, "vmtool")
+	if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.FS.Symlink(oldTarget, binLink); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := env.Deps()
+	deps.FS = noSymlinkerFS{FS: deps.FS}
+	j, err := jig.New(deps, _dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if err == nil && results.Err() == nil {
+		t.Fatal("Apply() succeeded, want no-Symlinker error")
+	}
+	if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, "jig.Symlinker") {
+		t.Errorf("Apply() errors = %v, want jig.Symlinker", errText)
+	}
+	if calls := env.Fetcher.Calls(); len(calls) != 0 {
+		t.Errorf("downloaded %v before rejecting missing Symlinker", calls)
+	}
+	assertBinary(t, env, oldTarget, "previous")
+	if target, ok := env.FS.Link(binLink); !ok || target != oldTarget {
+		t.Errorf("bin link after failure = %q, %v; want %q", target, ok, oldTarget)
+	}
+}
+
 // strictRemoveFS rejects removing a missing path, as some Filesystem
 // implementations do; jig must not depend on Remove tolerating it.
 type strictRemoveFS struct{ *jigtest.FS }
@@ -918,6 +1308,181 @@ func (s strictRemoveFS) Remove(path string) error {
 		return &fs.PathError{Op: "remove", Path: path, Err: fs.ErrNotExist}
 	}
 	return s.FS.Remove(path)
+}
+
+func TestApplyRelativeSDKDirsAndRelativeSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	dirs := jig.Dirs{Base: "jig", Bin: "jig/bin", Cache: "jig/cache", Home: "jig"}
+	body := []byte("relative sdk")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+	})
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}}
+	j, err := jig.New(env.Deps(), dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if err != nil || results.Err() != nil {
+		t.Fatalf("Apply() = %v, %v", err, results.Err())
+	}
+	link := filepath.Join("jig", "bin", "vmtool")
+	if target, ok := env.FS.Link(link); !ok {
+		t.Fatal("relative bin symlink missing")
+	} else if target != filepath.Join("..", "vmtool", "bin", "vmtool") {
+		t.Errorf("relative symlink target = %q", target)
+	}
+	if data, err := env.FS.ReadFile(link); err != nil || string(data) != "vmtool 2.0.0" {
+		t.Fatalf("ReadFile(relative symlink) = %q, %v", data, err)
+	}
+}
+
+func TestRemoveSDKPartialInstalls(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		seed func(*jigtest.Env, string)
+	}{
+		{
+			name: "only SDK directory",
+			seed: func(env *jigtest.Env, dest string) {
+				env.FS.Seed(filepath.Join(dest, "bin", "vmtool"), []byte("sdk"), 0o755)
+			},
+		},
+		{
+			name: "only dangling bin symlink",
+			seed: func(env *jigtest.Env, _ string) {
+				if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := env.FS.Symlink(filepath.Join(_dirs.Base, "vmtool", "bin", "vmtool"), filepath.Join(_dirs.Bin, "vmtool")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			j := newJig(t, env, _linux)
+			dest := filepath.Join(_dirs.Base, "vmtool")
+			tt.seed(env, dest)
+			asset := manifest.Asset{ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", SymlinkBin: true}
+			plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpRemove, Name: "vmtool", Kind: jig.KindTool, Asset: asset}}}
+			results, err := j.Apply(t.Context(), plan, nil)
+			if err != nil || results.Err() != nil {
+				t.Fatalf("Apply(remove) = %v, %v", err, results.Err())
+			}
+			if env.FS.Exists(dest) || env.FS.Exists(filepath.Join(_dirs.Bin, "vmtool")) {
+				t.Fatal("partial SDK install remains after removal")
+			}
+		})
+	}
+}
+
+func TestApplyMixedRelativeAbsoluteSDKDirsFailBeforeDownload(t *testing.T) {
+	env := jigtest.NewEnv()
+	dirs := jig.Dirs{Base: "jig", Bin: filepath.Join(_home, "bin"), Cache: "jig/cache", Home: "jig"}
+	body := []byte("mixed sdk")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}}
+	j, err := jig.New(env.Deps(), dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, "must both be absolute or both be relative") {
+		t.Fatalf("Apply() errors = %v", errText)
+	}
+	if calls := env.Fetcher.Calls(); len(calls) != 0 {
+		t.Errorf("downloaded %v for mixed Dirs", calls)
+	}
+}
+
+func TestSDKInstallDirBinRejectedByValidateAndApply(t *testing.T) {
+	env := jigtest.NewEnv()
+	body := []byte("bin overlap")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "bin", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}}
+	m := manifestOf(map[string]manifest.Tool{"vmtool": tool})
+	j := newJig(t, env, _linux)
+	env.FS.Seed(filepath.Join(_dirs.Bin, "other"), []byte("keep me"), 0o755)
+	if err := j.Validate(m); err == nil || !strings.Contains(err.Error(), "Dirs.Bin") {
+		t.Fatalf("Validate() = %v, want Dirs.Bin overlap", err)
+	}
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, "Dirs.Bin") {
+		t.Fatalf("Apply() = %v, want Dirs.Bin overlap", errText)
+	}
+	if calls := env.Fetcher.Calls(); len(calls) != 0 {
+		t.Errorf("downloaded %v for overlapping install_dir", calls)
+	}
+	if data, _, ok := env.FS.File(filepath.Join(_dirs.Bin, "other")); !ok || string(data) != "keep me" {
+		t.Fatal("overlap rejection deleted or modified Dirs.Bin")
+	}
+}
+
+func TestApplyMissingSDKExecutableLeavesDestAndLinkBehind(t *testing.T) {
+	env := jigtest.NewEnv()
+	body := []byte("missing executable")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"vmtool-sdk/lib/core": {Data: []byte("core")},
+	})
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}}
+	j := newJig(t, env, _linux)
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err := results.Err(); err == nil || !strings.Contains(err.Error(), "has no executable") {
+		t.Fatalf("Apply() = %v, want has no executable", err)
+	}
+	if env.FS.Exists(filepath.Join(_dirs.Base, "vmtool")) || env.FS.Exists(filepath.Join(_dirs.Bin, "vmtool")) {
+		t.Fatal("missing executable left SDK destination or bin symlink behind")
+	}
+}
+
+func TestApplySDKSymlinkFailureWithoutPreviousLeavesNothing(t *testing.T) {
+	env := jigtest.NewEnv()
+	body := []byte("symlink failure")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool"), Mode: 0o755},
+	})
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}}
+	deps := env.Deps()
+	deps.FS = &symlinkFailFS{FS: env.FS, err: errors.New("simulated symlink failure")}
+	j, err := jig.New(deps, _dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"vmtool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+	if errText := fmt.Sprint(err, results.Err()); !strings.Contains(errText, "create symlink") {
+		t.Fatalf("Apply() = %v", errText)
+	}
+	dest := filepath.Join(_dirs.Base, "vmtool")
+	binLink := filepath.Join(_dirs.Bin, "vmtool")
+	if env.FS.Exists(dest) || env.FS.Exists(binLink) {
+		t.Fatal("symlink failure left destination or bin link behind")
+	}
 }
 
 func TestApplyWorksWithAStrictRemove(t *testing.T) {

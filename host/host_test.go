@@ -91,6 +91,34 @@ func TestWrapBatch(t *testing.T) {
 	}
 }
 
+func TestFSSymlink(t *testing.T) {
+	dir := t.TempDir()
+	fsys := FS{}
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	if err := fsys.WriteFile(target, []byte("data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if !fsys.Exists(link) {
+		t.Fatal("symlink does not exist")
+	}
+	if data, err := fsys.ReadFile(link); err != nil || string(data) != "data" {
+		t.Fatalf("ReadFile(symlink) = %q, %v", data, err)
+	}
+	if err := fsys.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if fsys.Exists(link) {
+		t.Fatal("symlink still exists after Remove")
+	}
+	if !fsys.Exists(target) {
+		t.Fatal("Remove removed symlink target")
+	}
+}
+
 func TestFS(t *testing.T) {
 	dir := t.TempDir()
 	fsys := FS{}

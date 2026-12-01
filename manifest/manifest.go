@@ -90,14 +90,25 @@ type Asset struct {
 	ArchiveFormat Format `yaml:"archive_format" json:"archive_format"`
 	// BinaryName is the file name the binary is installed as.
 	BinaryName string `yaml:"binary_name" json:"binary_name"`
-	// BinaryPath is the slash-separated path of the binary inside the
-	// archive, when it differs from BinaryName; may contain {version}.
+	// BinaryPath locates the binary inside the archive for archive formats.
+	// For FormatSDK, it is the optional slash-separated path of the executable
+	// inside the installed SDK directory, defaulting to bin/<binary_name>.
+	// It may contain {version}.
 	BinaryPath string `yaml:"binary_path,omitempty" json:"binary_path,omitempty"`
 	// ExtraBinaries are further slash-separated archive paths installed
 	// next to the main binary under their base names; may contain {version}.
 	ExtraBinaries []string `yaml:"extra_binaries,omitempty" json:"extra_binaries,omitempty"`
 	// SDKDir is the archive directory kept intact for FormatSDK.
 	SDKDir string `yaml:"sdk_dir,omitempty" json:"sdk_dir,omitempty"`
+	// InstallDir is the directory name under Dirs.Base where a FormatSDK
+	// archive's SDKDir is installed. When empty, SDKDir is used.
+	InstallDir string `yaml:"install_dir,omitempty" json:"install_dir,omitempty"`
+	// SymlinkBin, for FormatSDK, exposes the installed binary through a
+	// symlink in Dirs.Bin named BinaryName pointing to the executable inside
+	// the installed directory. On Windows, symlink creation requires Developer
+	// Mode or SeCreateSymbolicLinkPrivilege. Binaries run through the symlink
+	// must resolve their own real path to locate sibling files.
+	SymlinkBin bool `yaml:"symlink_bin,omitempty" json:"symlink_bin,omitempty"`
 	// SHA256 is the hex-encoded SHA-256 of the downloaded file.
 	SHA256 string `yaml:"sha256" json:"sha256"`
 }

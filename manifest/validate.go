@@ -85,11 +85,23 @@ func (a Asset) problems() []error {
 		fail("sha256 must be 64 lowercase hex characters")
 	}
 	if a.BinaryPath != "" && !check.IsLocalPath(a.BinaryPath) {
-		fail("binary_path %q must be a relative path inside the archive", a.BinaryPath)
+		if a.ArchiveFormat == FormatSDK {
+			fail("binary_path %q must be a relative path inside the SDK directory", a.BinaryPath)
+		} else {
+			fail("binary_path %q must be a relative path inside the archive", a.BinaryPath)
+		}
 	}
 	for _, extra := range a.ExtraBinaries {
 		if !check.IsLocalPath(extra) {
 			fail("extra_binaries entry %q must be a relative path inside the archive", extra)
+		}
+	}
+	if a.InstallDir != "" {
+		if !check.IsLocalPath(a.InstallDir) {
+			fail("install_dir %q must be a relative local directory name", a.InstallDir)
+		}
+		if strings.Contains(a.InstallDir, VersionPlaceholder) {
+			fail("install_dir %q must not contain %s", a.InstallDir, VersionPlaceholder)
 		}
 	}
 
@@ -107,6 +119,12 @@ func (a Asset) problems() []error {
 	}
 	if a.SDKDir != "" && a.ArchiveFormat != FormatSDK {
 		fail("sdk_dir only applies to archive_format %q", FormatSDK)
+	}
+	if a.InstallDir != "" && a.ArchiveFormat != FormatSDK {
+		fail("install_dir only applies to archive_format %q", FormatSDK)
+	}
+	if a.SymlinkBin && a.ArchiveFormat != FormatSDK {
+		fail("symlink_bin only applies to archive_format %q", FormatSDK)
 	}
 	return errs
 }

@@ -19,6 +19,9 @@ import (
 func (j *Jig) removeTool(action Action) error {
 	var paths []string
 	if action.Asset.ArchiveFormat == manifest.FormatSDK {
+		if action.Asset.SymlinkBin {
+			paths = append(paths, filepath.Join(j.dirs.Bin, action.Asset.BinaryName))
+		}
 		paths = append(paths, j.SDKPath(action.Asset))
 	} else {
 		paths = append(paths, j.BinaryPath(action.Asset))

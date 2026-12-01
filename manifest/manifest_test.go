@@ -118,6 +118,8 @@ func TestValidateReportsProblems(t *testing.T) {
 			a.ArchiveFormat, a.BinaryPath, a.ExtraBinaries = manifest.FormatSDK, "", nil
 		}, "sdk_dir"},
 		{"sdk_dir without sdk format", "tool", func(_ *manifest.Tool, a *manifest.Asset) { a.SDKDir = "sdk" }, "sdk_dir only applies"},
+		{"install_dir without sdk format", "tool", func(_ *manifest.Tool, a *manifest.Asset) { a.InstallDir = "sdk" }, "install_dir only applies"},
+		{"symlink_bin without sdk format", "tool", func(_ *manifest.Tool, a *manifest.Asset) { a.SymlinkBin = true }, "symlink_bin only applies"},
 		{"binary format with binary path", "tool", func(_ *manifest.Tool, a *manifest.Asset) { a.ArchiveFormat = manifest.FormatBinary }, "do not apply"},
 	}
 	for _, tt := range tests {
@@ -149,5 +151,121 @@ func TestValidateReportsEveryProblem(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Validate() missing %q in:\n%v", want, err)
 		}
+	}
+}
+
+func TestValidateSDKBinaryPathErrorUsesSDKDirectory(t *testing.T) {
+	tool := validTool()
+	asset := tool.Platforms["linux_amd64"]
+	asset.ArchiveFormat = manifest.FormatSDK
+	asset.SDKDir = "my-sdk"
+	asset.BinaryPath = "../escape"
+	tool.Platforms["linux_amd64"] = asset
+	m := &manifest.Manifest{Tools: map[string]manifest.Tool{"tool": tool}}
+
+	if err := m.Validate(); err == nil || !strings.Contains(err.Error(), "inside the SDK directory") {
+		t.Fatalf("Validate() = %v, want SDK directory message", err)
+	}
+}
+
+func TestValidateAcceptsRelocatableFormatSDK(t *testing.T) {
+	tool := manifest.Tool{
+		Version: "2.1.0",
+		Platforms: map[string]manifest.Asset{
+			"linux_amd64": {
+				URL:           "https://example.com/mytool-{version}.zip",
+				ArchiveFormat: manifest.FormatSDK,
+				BinaryName:    "mytool",
+				SDKDir:        "mytool-sdk",
+				InstallDir:    "mytool",
+				BinaryPath:    "runtime/bin/mytool",
+				SymlinkBin:    true,
+				SHA256:        _sha,
+			},
+		},
+		VerifyCommand: []string{"mytool", "--version"},
+		VerifyPattern: "mytool {version}",
+	}
+	m := &manifest.Manifest{Tools: map[string]manifest.Tool{"mytool": tool}}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+}
+
+func TestValidateRejectsRelocatableFormatSDKFieldsInWrongFormats(t *testing.T) {
+	tests := []struct {
+		name   string
+		modify func(*manifest.Asset)
+		want   string
+	}{
+		{
+			name: "install_dir on tar",
+			modify: func(a *manifest.Asset) {
+				a.InstallDir = "mytool"
+			},
+			want: "install_dir only applies",
+		},
+		{
+			name: "symlink_bin on tar",
+			modify: func(a *manifest.Asset) {
+				a.SymlinkBin = true
+			},
+			want: "symlink_bin only applies",
+		},
+		{
+			name: "parent install_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = "mytool-sdk"
+				a.InstallDir = "../escape"
+			},
+			want: "install_dir",
+		},
+		{
+			name: "absolute install_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = "mytool-sdk"
+				a.InstallDir = "/opt/mytool"
+			},
+			want: "install_dir",
+		},
+		{
+			name: "versioned install_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = "mytool-{version}-sdk"
+				a.InstallDir = "mytool-{version}"
+			},
+			want: "must not contain",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tool := validTool()
+			asset := tool.Platforms["linux_amd64"]
+			tt.modify(&asset)
+			tool.Platforms["linux_amd64"] = asset
+			m := &manifest.Manifest{Tools: map[string]manifest.Tool{"tool": tool}}
+			err := m.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Validate() = %v, want error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveLeavesInstallDirUnchanged(t *testing.T) {
+	asset := manifest.Asset{
+		InstallDir: "mytool",
+		SDKDir:     "mytool-{version}",
+		BinaryPath: "runtime/{version}/mytool",
+	}
+	resolved := asset.Resolve("2.1.0")
+	if resolved.InstallDir != "mytool" {
+		t.Errorf("InstallDir = %q, want stable mytool", resolved.InstallDir)
+	}
+	if resolved.SDKDir != "mytool-2.1.0" || resolved.BinaryPath != "runtime/2.1.0/mytool" {
+		t.Errorf("resolved paths = SDKDir %q, BinaryPath %q", resolved.SDKDir, resolved.BinaryPath)
 	}
 }

@@ -45,6 +45,8 @@ type FS struct{}
 
 var _ jig.FS = FS{}
 
+var _ jig.Symlinker = FS{}
+
 // ReadFile reads the named file.
 func (FS) ReadFile(name string) ([]byte, error) { return os.ReadFile(name) }
 
@@ -64,12 +66,19 @@ func (FS) Exists(path string) bool {
 }
 
 // Remove deletes path and everything below it; a missing path is not an
-// error. See RemoveAll for how it handles files in use on Windows.
+// error. Lstat semantics are used for the final path, so a final symlink is
+// removed itself rather than its target. See RemoveAll for how it handles
+// files in use on Windows.
 func (FS) Remove(path string) error { return RemoveAll(path) }
 
-// Rename moves oldpath to newpath, replacing an existing file. See Rename
-// for how it handles files in use on Windows.
+// Rename moves oldpath to newpath, replacing an existing file. It operates
+// on symlinks themselves without following a final symlink. See Rename for
+// how it handles files in use on Windows.
 func (FS) Rename(oldpath, newpath string) error { return Rename(oldpath, newpath) }
+
+// Symlink creates newname as a symbolic link to oldname. On Windows,
+// creating symlinks requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+func (FS) Symlink(oldname, newname string) error { return os.Symlink(oldname, newname) }
 
 // Chmod changes the mode of the named file.
 func (FS) Chmod(name string, mode fs.FileMode) error { return os.Chmod(name, mode) }

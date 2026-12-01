@@ -331,6 +331,38 @@ func mustStatus(t *testing.T, j *jig.Jig, m *manifest.Manifest) []jig.Status {
 	return statuses
 }
 
+func TestPlanRemoveRecordedRemovesRelocatableSDKDirectoryAndSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+	body := []byte("recorded sdk")
+	env.Fetcher.Serve("https://example.com/vmtool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"vmtool-sdk/bin/vmtool": {Data: []byte("vmtool 2.0.0"), Mode: 0o755},
+	})
+	asset := manifest.Asset{URL: "https://example.com/vmtool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "vmtool", SDKDir: "vmtool-sdk", InstallDir: "vmtool", BinaryPath: "bin/vmtool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"vmtool", "--version"}, VerifyPattern: "vmtool {version}"}
+	m := manifestOf(map[string]manifest.Tool{"vmtool": tool})
+
+	applyPlan(t, j, j.Plan(mustStatus(t, j, m), jig.PlanOptions{}))
+	dest := j.SDKPath(asset)
+	binLink := filepath.Join(_dirs.Bin, "vmtool")
+	if !env.FS.Exists(dest) || !env.FS.Exists(binLink) {
+		t.Fatal("SDK directory or bin symlink was not recorded as installed")
+	}
+
+	plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyPlan(t, j, plan)
+	if env.FS.Exists(dest) {
+		t.Error("recorded SDK directory still exists")
+	}
+	if env.FS.Exists(binLink) {
+		t.Error("recorded SDK bin symlink still exists")
+	}
+}
+
 func TestPlanRemoveRecordedRemovesWhatTheManifestDropped(t *testing.T) {
 	env := jigtest.NewEnv()
 	f := newFakes()
