@@ -4,11 +4,13 @@
 
 // Package kinds provides jig's built-in extra handlers:
 //
-//	gh-extension  GitHub CLI extensions          (via gh)
-//	uv-tool       Python apps from uv tool       (via uv)
-//	node-runtime  a Node.js release channel      (via fnm)
-//	npm-global    global npm packages            (via fnm and npm)
-//	jdk           a Java Development Kit          (via Coursier, cs)
+//	gh-extension     GitHub CLI extensions          (via gh)
+//	gcloud-component Google Cloud SDK components   (via gcloud)
+//	uv-tool          Python apps from uv tool       (via uv)
+//	uv-python        managed Python runtimes        (via uv)
+//	node-runtime     a Node.js release channel      (via fnm)
+//	npm-global       global npm packages            (via fnm and npm)
+//	jdk              a Java Development Kit          (via Coursier, cs)
 //
 // Detection never changes the machine, and removing an item that is already
 // gone reports jig.ErrNotInstalled.
@@ -28,7 +30,7 @@ import (
 
 // Defaults returns every built-in handler.
 func Defaults() []jig.Handler {
-	return []jig.Handler{GhExtension{}, UVTool{}, NodeRuntime{}, NPMGlobal{}, JDK{}}
+	return []jig.Handler{GhExtension{}, GcloudComponent{}, UVTool{}, UVPython{}, NodeRuntime{}, NPMGlobal{}, JDK{}}
 }
 
 // fields describes the kind-specific fields a handler accepts.
