@@ -9,8 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
+	"net"
+	"net/http"
+	"net/url"
 	"path"
 	"path/filepath"
 	"slices"
@@ -24,6 +28,109 @@ import (
 
 // ErrChecksumMismatch means a download did not match the manifest's checksum.
 var ErrChecksumMismatch = fetch.ErrChecksumMismatch
+
+// ErrHook identifies an error returned by a post-install hook.
+var ErrHook = errors.New("post-install hook")
+
+// RetryPolicy configures retries for transient install failures in Apply.
+type RetryPolicy struct {
+	// Attempts is the maximum number of attempts (including the first try).
+	// Values <= 1 disable retries.
+	Attempts int
+	// BaseDelay is the delay before the first retry; subsequent retries
+	// double it (BaseDelay << (retryIndex - 1)). Zero retries immediately.
+	BaseDelay time.Duration
+	// ShouldRetry decides whether a failed install attempt may be retried. When
+	// nil, DefaultShouldRetry is used. The callback may run concurrently for independent actions and must therefore be safe for
+	// concurrent use. It is not called on the final attempt or when Attempts
+	// is 1 or less. Remove actions, ErrNotInstalled, ErrUnknownKind,
+	// ErrChecksumMismatch, ErrHook, ErrRequirementFailed, unsupported
+	// platforms, invalid manifests, extraction/place errors, and caller-context
+	// cancellation or expiry are never retried regardless of this callback.
+	ShouldRetry func(action Action, err error) bool
+}
+
+// WithRetry configures retries for transient install failures.
+func WithRetry(policy RetryPolicy) Option {
+	return func(j *Jig) { j.retry = policy }
+}
+
+// neverRetry reports errors that cannot become successful when retried.
+func neverRetry(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		if _, wrappedURL := errors.AsType[*url.Error](err); wrappedURL {
+			return false
+		}
+		if _, wrappedOp := errors.AsType[*net.OpError](err); wrappedOp {
+			return false
+		}
+		return true
+	}
+	if errors.Is(err, ErrNotInstalled) ||
+		errors.Is(err, ErrUnknownKind) ||
+		errors.Is(err, ErrChecksumMismatch) ||
+		errors.Is(err, ErrHook) ||
+		errors.Is(err, ErrRequirementFailed) ||
+		errors.Is(err, manifest.ErrPlatformNotSupported) {
+		return true
+	}
+	if _, ok := errors.AsType[*invalidManifestSHA256Error](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*nonDownloadError](err); ok {
+		return true
+	}
+	return false
+}
+
+// DefaultShouldRetry reports whether action's tool download or network error
+// is considered transient. Extras do not retry by default. Custom Fetcher
+// download errors are transient unless they wrap a permanent *fetch.StatusError,
+// ErrChecksumMismatch, or context.Canceled.
+func DefaultShouldRetry(action Action, err error) bool {
+	if err == nil || action.Kind != KindTool || action.Op == OpRemove {
+		return false
+	}
+	if neverRetry(err) {
+		return false
+	}
+
+	if statusErr, ok := errors.AsType[*fetch.StatusError](err); ok {
+		return statusErr.StatusCode == http.StatusRequestTimeout ||
+			statusErr.StatusCode == http.StatusTooManyRequests ||
+			statusErr.StatusCode >= 500 && statusErr.StatusCode <= 599
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		if _, wrappedURL := errors.AsType[*url.Error](err); wrappedURL {
+			return true
+		}
+		if _, wrappedOp := errors.AsType[*net.OpError](err); wrappedOp {
+			return true
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	if _, ok := errors.AsType[*downloadError](err); ok {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
 
 // FS is the filesystem jig installs into.
 type FS interface {
@@ -60,7 +167,8 @@ type Fetcher interface {
 // VerifyingFetcher is a Fetcher that can check the SHA-256 while it
 // downloads. jig uses DownloadVerified when available; otherwise it reads
 // the downloaded file back to verify it. DownloadVerified must leave nothing
-// at dest when the checksum does not match.
+// at dest when the checksum does not match and checksum mismatches must wrap
+// ErrChecksumMismatch.
 type VerifyingFetcher interface {
 	Fetcher
 	DownloadVerified(ctx context.Context, url, dest, sha256 string) error
@@ -180,6 +288,7 @@ type Jig struct {
 	dirs          Dirs
 	platform      manifest.Platform
 	parallelism   int
+	retry         RetryPolicy
 	postInstall   map[string]PostInstallHook
 	handlers      map[Kind]Handler
 	beforeKind    map[Kind]func(context.Context) error

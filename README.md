@@ -199,6 +199,10 @@ Pass options to `jig.New`:
   binaries, for health checks that inspect what the user's shell runs.
 - `jig.WithParallelism(n)` and `jig.WithTimeouts(probe, mutate)` tune concurrency and command
   timeouts.
+- `jig.WithRetry(jig.RetryPolicy{...})` configures retries. Tool downloads retry by default for
+  transient HTTP and network failures; extra installs retry only with a custom `ShouldRetry`.
+  Checksum, hook, unsafe archive, unknown-kind and caller-cancellation failures always fail fast.
+  Retry progress is reported by `jig.EventRetrying`.
 
 ## License
 

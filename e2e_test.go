@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rauny-brandao/jig"
 	"github.com/rauny-brandao/jig/host"
@@ -39,7 +40,11 @@ func TestEndToEnd(t *testing.T) {
 	}
 	dirs := jig.Dirs{Base: root, Bin: filepath.Join(root, "bin"), Cache: filepath.Join(root, "cache"), Home: root}
 	platform := manifest.Current()
-	j, err := jig.New(host.Deps(), dirs, platform, jig.WithHandlers(kinds.Defaults()...), jig.WithRecord(filepath.Join(root, "record.json")))
+	j, err := jig.New(host.Deps(), dirs, platform,
+		jig.WithHandlers(kinds.Defaults()...),
+		jig.WithRecord(filepath.Join(root, "record.json")),
+		jig.WithRetry(jig.RetryPolicy{Attempts: 3, BaseDelay: time.Second}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +60,11 @@ func TestEndToEnd(t *testing.T) {
 
 	before := status(t, j, m)
 	results, err := j.Apply(t.Context(), j.Plan(before, jig.PlanOptions{Select: selected}), func(e jig.Event) {
-		t.Logf("%s %s %s", e.Type, e.Action.Op, e.Action.Name)
+		if e.Type == jig.EventRetrying {
+			t.Logf("%s %s %s attempt=%d/%d err=%v", e.Type, e.Action.Op, e.Action.Name, e.Attempt, e.MaxAttempts, e.Err)
+		} else {
+			t.Logf("%s %s %s", e.Type, e.Action.Op, e.Action.Name)
+		}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +123,11 @@ func planRemoveRecorded(t *testing.T, j *jig.Jig, opts jig.RemoveOptions) jig.Pl
 func remove(t *testing.T, j *jig.Jig, plan jig.Plan) {
 	t.Helper()
 	results, err := j.Apply(t.Context(), plan, func(e jig.Event) {
-		t.Logf("%s %s %s", e.Type, e.Action.Op, e.Action.Name)
+		if e.Type == jig.EventRetrying {
+			t.Logf("%s %s %s attempt=%d/%d err=%v", e.Type, e.Action.Op, e.Action.Name, e.Attempt, e.MaxAttempts, e.Err)
+		} else {
+			t.Logf("%s %s %s", e.Type, e.Action.Op, e.Action.Name)
+		}
 	})
 	if err != nil {
 		t.Fatal(err)

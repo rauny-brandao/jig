@@ -10,17 +10,23 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rauny-brandao/jig"
+	"github.com/rauny-brandao/jig/archive"
 	"github.com/rauny-brandao/jig/fetch"
+	"github.com/rauny-brandao/jig/host"
 	"github.com/rauny-brandao/jig/jigtest"
 	"github.com/rauny-brandao/jig/manifest"
 )
@@ -872,14 +878,74 @@ func TestApplyCleansUpHomePaths(t *testing.T) {
 
 func TestApplyFailsWhenThePostInstallHookFails(t *testing.T) {
 	env := jigtest.NewEnv()
-	j := newJig(t, env, _linux, jig.WithPostInstall("gh", func(context.Context, jig.InstallInfo) error {
-		return errors.New("hook broke")
-	}))
+	j := newJig(t, env, _linux,
+		jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool { return true }}),
+		jig.WithPostInstall("gh", func(context.Context, jig.InstallInfo) error {
+			return errors.New("hook broke")
+		}),
+	)
 
-	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"gh": archiveTool(env, "gh", "2.1.0")}))
+	results, events := install(t, j, manifestOf(map[string]manifest.Tool{"gh": archiveTool(env, "gh", "2.1.0")}))
 
-	if err := results.Err(); err == nil || !strings.Contains(err.Error(), "hook broke") {
-		t.Fatalf("Apply() error = %v, want hook error", err)
+	if err := results.Err(); err == nil || !errors.Is(err, jig.ErrHook) || !strings.Contains(err.Error(), "hook broke") {
+		t.Fatalf("Apply() error = %v, want ErrHook and hook error", err)
+	}
+	for _, event := range events {
+		if event.Type == jig.EventRetrying {
+			t.Fatalf("hook failure was retried: %+v", events)
+		}
+	}
+}
+
+func TestApplyToolRemoveNeverRetriesAndPostHookDoesNotRun(t *testing.T) {
+	env := jigtest.NewEnv()
+	tool := archiveTool(env, "gh", "2.1.0")
+	env.FS.Seed(filepath.Join(_dirs.Bin, "gh"), []byte("gh binary"), 0o755)
+	removeErr := errors.New("remove failed")
+	deps := env.Deps()
+	deps.FS = failingRemoveFS{FS: env.FS, err: removeErr}
+	var callbackCalls atomic.Int32
+	var hookCalls atomic.Int32
+	j, err := jig.New(deps, _dirs, _linux,
+		jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool {
+			callbackCalls.Add(1)
+			return true
+		}}),
+		jig.WithPostInstall("gh", func(context.Context, jig.InstallInfo) error {
+			hookCalls.Add(1)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := tool.Platforms["linux_amd64"]
+	plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpRemove, Name: "gh", Kind: jig.KindTool, Asset: asset}}}
+	var events []jig.Event
+	results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+	if applyErr != nil {
+		t.Fatal(applyErr)
+	}
+	if results.Err() == nil || !strings.Contains(results.Err().Error(), "remove failed") {
+		t.Fatalf("Apply() results error = %v, want remove failed", results.Err())
+	}
+	if callbackCalls.Load() != 0 {
+		t.Errorf("ShouldRetry calls = %d, want 0", callbackCalls.Load())
+	}
+	if hookCalls.Load() != 0 {
+		t.Errorf("post-install hook calls = %d, want 0", hookCalls.Load())
+	}
+	var retries, failures int
+	for _, event := range events {
+		if event.Type == jig.EventRetrying {
+			retries++
+		}
+		if event.Type == jig.EventFailed {
+			failures++
+		}
+	}
+	if retries != 0 || failures != 1 {
+		t.Errorf("events retries/failures = %d/%d, want 0/1; %+v", retries, failures, events)
 	}
 }
 
@@ -1050,6 +1116,59 @@ func assertBinary(t *testing.T, env *jigtest.Env, path, content string) {
 	}
 }
 
+type transientNetError struct{ timeout bool }
+
+func (e transientNetError) Error() string   { return "transient network error" }
+func (e transientNetError) Timeout() bool   { return e.timeout }
+func (e transientNetError) Temporary() bool { return true }
+
+var _ net.Error = transientNetError{}
+
+type sequenceFetcher struct {
+	mu       sync.Mutex
+	fs       jig.FS
+	body     []byte
+	failures []error
+	calls    int
+	cancel   context.CancelFunc
+}
+
+func (f *sequenceFetcher) Download(ctx context.Context, _ string, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	call := f.calls
+	f.calls++
+	var err error
+	if call < len(f.failures) {
+		err = f.failures[call]
+	}
+	f.mu.Unlock()
+	if f.cancel != nil {
+		f.cancel()
+	}
+	if err != nil {
+		return err
+	}
+	return f.fs.WriteFile(dest, f.body, 0o644)
+}
+
+func (f *sequenceFetcher) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func retryToolPlan(name, url string, bodies ...[]byte) jig.Plan {
+	body := []byte("retry body")
+	if len(bodies) > 0 {
+		body = bodies[0]
+	}
+	asset := manifest.Asset{URL: url, SHA256: digest(body), ArchiveFormat: manifest.FormatBinary, BinaryName: name}
+	return jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: name, Kind: jig.KindTool, Asset: asset}}}
+}
+
 func eventTypes(events []jig.Event) []string {
 	types := make([]string, len(events))
 	for i, e := range events {
@@ -1179,6 +1298,127 @@ func TestSDKRollbackStagesBeforeTouchingPreviousDest(t *testing.T) {
 	}
 }
 
+func TestApplyRetriesTransientToolDownloads(t *testing.T) {
+	for _, statusCode := range []int{408, 429, 503} {
+		t.Run(fmt.Sprintf("status_%d", statusCode), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("retry body")
+			url := "https://example.com/retry.bin"
+			asset := manifest.Asset{URL: url, SHA256: digest(body), ArchiveFormat: manifest.FormatBinary, BinaryName: "retry"}
+			fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{
+				&fetch.StatusError{URL: url, StatusCode: statusCode, Status: fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode))},
+			}}
+			deps := env.Deps()
+			deps.Fetcher = fetcher
+			j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "retry", Kind: jig.KindTool, Asset: asset}}}
+			var events []jig.Event
+			results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+			if applyErr != nil || results.Err() != nil {
+				t.Fatalf("Apply() = %v, %v", applyErr, results.Err())
+			}
+			if got := fetcher.Calls(); got != 2 {
+				t.Errorf("download calls = %d, want 2", got)
+			}
+			if len(events) != 3 || events[0].Type != jig.EventStarted || events[1].Type != jig.EventRetrying || events[2].Type != jig.EventSucceeded {
+				t.Fatalf("events = %+v, want started/retrying/succeeded", events)
+			}
+			if events[1].Attempt != 2 || events[1].MaxAttempts != 3 {
+				t.Errorf("retry event = %+v, want attempt 2 of 3", events[1])
+			}
+		})
+	}
+
+	for _, transient := range []error{transientNetError{timeout: false}, transientNetError{timeout: true}, io.EOF, io.ErrUnexpectedEOF} {
+		t.Run(fmt.Sprintf("network_%T", transient), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("retry network body")
+			url := "https://example.com/retry-network.bin"
+			asset := manifest.Asset{URL: url, SHA256: digest(body), ArchiveFormat: manifest.FormatBinary, BinaryName: "retry"}
+			fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{transient}}
+			deps := env.Deps()
+			deps.Fetcher = fetcher
+			j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "retry", Kind: jig.KindTool, Asset: asset}}}
+			var events []jig.Event
+			results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+			if applyErr != nil || results.Err() != nil {
+				t.Fatalf("Apply() = %v, %v", applyErr, results.Err())
+			}
+			if fetcher.Calls() != 2 || len(events) != 3 || events[1].Type != jig.EventRetrying {
+				t.Errorf("calls/events = %d/%+v, want 2 and started/retrying/succeeded", fetcher.Calls(), events)
+			}
+		})
+	}
+}
+
+func TestApplyFailsFastOnPermanentToolErrors(t *testing.T) {
+	statusTests := []int{400, 401, 403, 404}
+	for _, statusCode := range statusTests {
+		t.Run(fmt.Sprintf("status_%d", statusCode), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("permanent body")
+			url := "https://example.com/permanent.bin"
+			asset := manifest.Asset{URL: url, SHA256: digest(body), ArchiveFormat: manifest.FormatBinary, BinaryName: "permanent"}
+			fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{
+				&fetch.StatusError{URL: url, StatusCode: statusCode, Status: http.StatusText(statusCode)},
+			}}
+			deps := env.Deps()
+			deps.Fetcher = fetcher
+			j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "permanent", Kind: jig.KindTool, Asset: asset}}}
+			var events []jig.Event
+			results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+			_ = applyErr
+			if results.Err() == nil {
+				t.Fatal("Apply() succeeded, want permanent error")
+			}
+			if fetcher.Calls() != 1 {
+				t.Errorf("download calls = %d, want 1", fetcher.Calls())
+			}
+			if retryIndex := slices.IndexFunc(events, func(e jig.Event) bool { return e.Type == jig.EventRetrying }); retryIndex >= 0 {
+				t.Errorf("unexpected retry event: %+v", events)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		asset manifest.Asset
+	}{
+		{name: "checksum mismatch", asset: manifest.Asset{URL: "https://example.com/checksum", SHA256: strings.Repeat("0", 64), ArchiveFormat: manifest.FormatBinary, BinaryName: "tool"}},
+		{name: "bad manifest sha256", asset: manifest.Asset{URL: "https://example.com/badsha", SHA256: "bad", ArchiveFormat: manifest.FormatBinary, BinaryName: "tool"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			if tc.name == "checksum mismatch" {
+				env.Fetcher.Serve(tc.asset.URL, []byte("tampered"))
+			}
+			j := newJig(t, env, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3}))
+			plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "tool", Kind: jig.KindTool, Asset: tc.asset}}}
+			var events []jig.Event
+			results, _ := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+			if results.Err() == nil {
+				t.Fatal("Apply() succeeded, want permanent error")
+			}
+			for _, e := range events {
+				if e.Type == jig.EventRetrying {
+					t.Fatalf("unexpected retry event: %+v", e)
+				}
+			}
+		})
+	}
+}
+
 func TestSDKSymlinkFailuresRollBackDestAndKeepPreviousLink(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -1299,8 +1539,357 @@ func TestSDKRequiresSymlinkerBeforeTouchingDest(t *testing.T) {
 	}
 }
 
+func TestApplyExhaustsRetriesAndHonorsAttemptLimit(t *testing.T) {
+	for _, attempts := range []int{0, 1, -1} {
+		t.Run(fmt.Sprintf("attempts_%d", attempts), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("one attempt")
+			url := "https://example.com/one.bin"
+			fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"}}}
+			deps := env.Deps()
+			deps.Fetcher = fetcher
+			j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: attempts}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := retryToolPlan("tool", url)
+			var events []jig.Event
+			results, _ := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+			if results.Err() == nil || fetcher.Calls() != 1 {
+				t.Fatalf("Apply() = %v, calls=%d; want 1 permanent attempt", results.Err(), fetcher.Calls())
+			}
+			for _, e := range events {
+				if e.Type == jig.EventRetrying {
+					t.Fatalf("unexpected retry event: %+v", e)
+				}
+			}
+		})
+	}
+
+	t.Run("exhaust 3 attempts", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		body := []byte("never")
+		url := "https://example.com/exhaust.bin"
+		fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{
+			&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+			&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+			&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+		}}
+		deps := env.Deps()
+		deps.Fetcher = fetcher
+		j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := retryToolPlan("tool", url)
+		var events []jig.Event
+		results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+		if applyErr != nil || results.Err() == nil {
+			t.Fatalf("Apply() = %v, %v", applyErr, results.Err())
+		}
+		if fetcher.Calls() != 3 {
+			t.Errorf("download calls = %d, want 3", fetcher.Calls())
+		}
+		retries := 0
+		failed := 0
+		for _, e := range events {
+			if e.Type == jig.EventRetrying {
+				retries++
+			}
+			if e.Type == jig.EventFailed {
+				failed++
+			}
+		}
+		if retries != 2 || failed != 1 {
+			t.Errorf("event retry/failed counts = %d/%d, want 2/1; events=%+v", retries, failed, events)
+		}
+	})
+}
+
+func TestDefaultShouldRetry(t *testing.T) {
+	tool := jig.Action{Op: jig.OpInstall, Kind: jig.KindTool}
+	extra := jig.Action{Op: jig.OpInstall, Kind: jig.Kind("extra")}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "408", err: &fetch.StatusError{StatusCode: 408}, want: true},
+		{name: "429", err: &fetch.StatusError{StatusCode: 429}, want: true},
+		{name: "500", err: &fetch.StatusError{StatusCode: 500}, want: true},
+		{name: "503", err: &fetch.StatusError{StatusCode: 503}, want: true},
+		{name: "599", err: &fetch.StatusError{StatusCode: 599}, want: true},
+		{name: "600", err: &fetch.StatusError{StatusCode: 600}, want: false},
+		{name: "618", err: &fetch.StatusError{StatusCode: 618}, want: false},
+		{name: "400", err: &fetch.StatusError{StatusCode: 400}, want: false},
+		{name: "401", err: &fetch.StatusError{StatusCode: 401}, want: false},
+		{name: "403", err: &fetch.StatusError{StatusCode: 403}, want: false},
+		{name: "404", err: &fetch.StatusError{StatusCode: 404}, want: false},
+		{name: "net timeout", err: transientNetError{timeout: true}, want: true},
+		{name: "net refused", err: transientNetError{timeout: false}, want: true},
+		{name: "EOF", err: io.EOF, want: true},
+		{name: "unexpected EOF", err: io.ErrUnexpectedEOF, want: true},
+		{name: "checksum", err: jig.ErrChecksumMismatch, want: false},
+		{name: "hook", err: jig.ErrHook, want: false},
+		{name: "unsafe path", err: archive.ErrUnsafePath, want: false},
+		{name: "canceled", err: context.Canceled, want: false},
+		{name: "deadline", err: context.DeadlineExceeded, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := jig.DefaultShouldRetry(tool, tc.err); got != tc.want {
+				t.Errorf("DefaultShouldRetry() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if jig.DefaultShouldRetry(extra, errors.New("transient")) {
+		t.Error("DefaultShouldRetry() retried an extra")
+	}
+	if jig.DefaultShouldRetry(jig.Action{Op: jig.OpRemove, Kind: jig.KindTool}, &fetch.StatusError{StatusCode: 503}) {
+		t.Error("DefaultShouldRetry() retried an OpRemove")
+	}
+}
+
+func TestApplyRealHTTPClientTimeoutIsRetried(t *testing.T) {
+	var requests atomic.Int32
+	body := []byte("real timeout body")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := requests.Add(1)
+		if call == 1 {
+			time.Sleep(120 * time.Millisecond)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(server.Close)
+
+	root := t.TempDir()
+	dirs := jig.Dirs{Base: filepath.Join(root, "base"), Bin: filepath.Join(root, "bin"), Cache: filepath.Join(root, "cache"), Home: root}
+	deps := host.Deps()
+	deps.Fetcher = &fetch.Client{HTTP: &http.Client{Timeout: 50 * time.Millisecond}}
+	j, err := jig.New(deps, dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3, BaseDelay: time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := manifest.Asset{URL: server.URL + "/tool", SHA256: digest(body), ArchiveFormat: manifest.FormatBinary, BinaryName: "tool"}
+	plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "tool", Kind: jig.KindTool, Asset: asset}}}
+	var events []jig.Event
+	results, applyErr := j.Apply(t.Context(), plan, func(e jig.Event) { events = append(events, e) })
+	if applyErr != nil || results.Err() != nil {
+		t.Fatalf("Apply() = %v, %v", applyErr, results.Err())
+	}
+	if requests.Load() != 2 {
+		t.Errorf("HTTP requests = %d, want 2", requests.Load())
+	}
+	if len(events) != 3 || events[0].Type != jig.EventStarted || events[1].Type != jig.EventRetrying || events[2].Type != jig.EventSucceeded {
+		t.Errorf("events = %+v, want started/retrying/succeeded", events)
+	}
+}
+
+func TestApplyShouldRetryNotCalledAtLimits(t *testing.T) {
+	for _, attempts := range []int{0, 1, -1} {
+		t.Run(fmt.Sprintf("attempts=%d", attempts), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			body := []byte("limit body")
+			url := "https://example.com/limit.bin"
+			fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"}}}
+			deps := env.Deps()
+			deps.Fetcher = fetcher
+			var calls atomic.Int32
+			j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: attempts, ShouldRetry: func(jig.Action, error) bool { calls.Add(1); return true }}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, _ := j.Apply(t.Context(), retryToolPlan("tool", url, body), nil)
+			if results.Err() == nil {
+				t.Fatal("Apply() succeeded, want error")
+			}
+			if calls.Load() != 0 || fetcher.Calls() != 1 {
+				t.Errorf("ShouldRetry/download calls = %d/%d, want 0/1", calls.Load(), fetcher.Calls())
+			}
+		})
+	}
+
+	t.Run("final attempt", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		body := []byte("final body")
+		url := "https://example.com/final.bin"
+		fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{
+			&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+			&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+			&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+		}}
+		deps := env.Deps()
+		deps.Fetcher = fetcher
+		var calls atomic.Int32
+		j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool { calls.Add(1); return true }}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, _ := j.Apply(t.Context(), retryToolPlan("tool", url, body), nil)
+		if results.Err() == nil {
+			t.Fatal("Apply() succeeded, want error")
+		}
+		if calls.Load() != 2 || fetcher.Calls() != 3 {
+			t.Errorf("ShouldRetry/download calls = %d/%d, want 2/3", calls.Load(), fetcher.Calls())
+		}
+	})
+}
+
+func TestApplyUnknownKindIsNeverRetried(t *testing.T) {
+	env := jigtest.NewEnv()
+	var calls atomic.Int32
+	j := newJig(t, env, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool { calls.Add(1); return true }}))
+	plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: "mystery", Kind: jig.Kind("mystery")}}}
+	results, applyErr := j.Apply(t.Context(), plan, nil)
+	if applyErr != nil {
+		t.Fatal(applyErr)
+	}
+	if results.Err() == nil || !errors.Is(results.Err(), jig.ErrUnknownKind) {
+		t.Fatalf("Apply() result = %v, want ErrUnknownKind", results.Err())
+	}
+	if calls.Load() != 0 {
+		t.Errorf("ShouldRetry calls = %d, want 0", calls.Load())
+	}
+}
+
+func TestApplyCancellationAfterSuccessfulFetchStillSucceeds(t *testing.T) {
+	env := jigtest.NewEnv()
+	body := []byte("cancel after success")
+	url := "https://example.com/cancel-success.bin"
+	ctx, cancel := context.WithCancel(t.Context())
+	fetcher := &sequenceFetcher{fs: env.FS, body: body, cancel: cancel}
+	deps := env.Deps()
+	deps.Fetcher = fetcher
+	var hooks atomic.Int32
+	j, err := jig.New(deps, _dirs, _linux,
+		jig.WithRetry(jig.RetryPolicy{Attempts: 3, ShouldRetry: func(jig.Action, error) bool { return true }}),
+		jig.WithPostInstall("tool", func(context.Context, jig.InstallInfo) error { hooks.Add(1); return nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []jig.Event
+	results, applyErr := j.Apply(ctx, retryToolPlan("tool", url, body), func(e jig.Event) { events = append(events, e) })
+	if !errors.Is(applyErr, context.Canceled) {
+		t.Fatalf("Apply() error = %v, want context.Canceled", applyErr)
+	}
+	if results.Err() != nil {
+		t.Fatalf("result error = %v, want success despite post-action cancellation", results.Err())
+	}
+	if hooks.Load() != 1 {
+		t.Errorf("hook calls = %d, want 1", hooks.Load())
+	}
+	if len(events) != 2 || events[0].Type != jig.EventStarted || events[1].Type != jig.EventSucceeded {
+		t.Errorf("events = %+v, want started/succeeded", events)
+	}
+}
+
+func TestApplyCancellationDuringBackoffAndAttempt(t *testing.T) {
+	t.Run("during backoff", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		body := []byte("backoff body")
+		url := "https://example.com/backoff.bin"
+		fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"}}}
+		deps := env.Deps()
+		deps.Fetcher = fetcher
+		j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3, BaseDelay: 5 * time.Second}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		plan := retryToolPlan("tool", url)
+		var events []jig.Event
+		started := time.Now()
+		results, applyErr := j.Apply(ctx, plan, func(e jig.Event) {
+			events = append(events, e)
+			if e.Type == jig.EventRetrying {
+				cancel()
+			}
+		})
+		if time.Since(started) > time.Second {
+			t.Errorf("cancellation during backoff took %v", time.Since(started))
+		}
+		if !errors.Is(applyErr, context.Canceled) || !errors.Is(results.Err(), context.Canceled) {
+			t.Fatalf("Apply() = %v, %v; want context.Canceled", applyErr, results.Err())
+		}
+		if fetcher.Calls() != 1 {
+			t.Errorf("download calls = %d, want 1", fetcher.Calls())
+		}
+		if len(events) != 3 || events[0].Type != jig.EventStarted || events[1].Type != jig.EventRetrying || events[2].Type != jig.EventFailed {
+			t.Errorf("events = %+v, want started/retrying/failed", events)
+		}
+	})
+
+	t.Run("during attempt", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		body := []byte("attempt body")
+		url := "https://example.com/attempt.bin"
+		ctx, cancel := context.WithCancel(t.Context())
+		fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{context.Canceled}, cancel: cancel}
+		var callbackCalls atomic.Int32
+		deps := env.Deps()
+		deps.Fetcher = fetcher
+		j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{
+			Attempts: 3,
+			ShouldRetry: func(jig.Action, error) bool {
+				callbackCalls.Add(1)
+				return true
+			},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := retryToolPlan("tool", url)
+		_, applyErr := j.Apply(ctx, plan, nil)
+		if !errors.Is(applyErr, context.Canceled) {
+			t.Fatalf("Apply() error = %v, want context.Canceled", applyErr)
+		}
+		if fetcher.Calls() != 1 {
+			t.Errorf("download calls = %d, want 1", fetcher.Calls())
+		}
+		if callbackCalls.Load() != 0 {
+			t.Errorf("ShouldRetry calls = %d, want 0", callbackCalls.Load())
+		}
+	})
+}
+
+func TestApplyRetryBackoffDoubling(t *testing.T) {
+	env := jigtest.NewEnv()
+	body := []byte("backoff body")
+	url := "https://example.com/double.bin"
+	fetcher := &sequenceFetcher{fs: env.FS, body: body, failures: []error{
+		&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+		&fetch.StatusError{URL: url, StatusCode: 503, Status: "503 Service Unavailable"},
+	}}
+	deps := env.Deps()
+	deps.Fetcher = fetcher
+	base := 15 * time.Millisecond
+	j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{Attempts: 3, BaseDelay: base}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := retryToolPlan("tool", url, body)
+	started := time.Now()
+	results, applyErr := j.Apply(t.Context(), plan, nil)
+	elapsed := time.Since(started)
+	if applyErr != nil || results.Err() != nil {
+		t.Fatalf("Apply() = %v, %v", applyErr, results.Err())
+	}
+	if elapsed < 3*base {
+		t.Errorf("elapsed = %v, want at least %v for 15ms+30ms backoff", elapsed, 3*base)
+	}
+}
+
 // strictRemoveFS rejects removing a missing path, as some Filesystem
 // implementations do; jig must not depend on Remove tolerating it.
+type failingRemoveFS struct {
+	*jigtest.FS
+	err error
+}
+
+func (f failingRemoveFS) Remove(string) error { return f.err }
+
 type strictRemoveFS struct{ *jigtest.FS }
 
 func (s strictRemoveFS) Remove(path string) error {
