@@ -159,6 +159,25 @@ type Symlinker interface {
 	Symlink(oldname, newname string) error
 }
 
+// DirReader is an optional interface implemented by FS implementations
+// that can list directory entries. Entries follow os.ReadDir/Lstat semantics:
+// directories and symlinks are identified by their entry metadata rather than
+// following a final symlink. FS wrappers should forward ReadDir. It is used to
+// sweep stale Windows backup binaries (*.jig-old.*) from Dirs.Bin.
+type DirReader interface {
+	ReadDir(name string) ([]fs.DirEntry, error)
+}
+
+// FileRemover is an optional interface implemented by FS implementations
+// that can delete a single file or symbolic link in one attempt without
+// retrying on Windows file-in-use errors. jig uses it for best-effort
+// cleanup of Windows backup binaries (*.jig-old.*) so locked executables
+// do not stall installs or sweeps. FS wrappers should forward RemoveFile
+// alongside Symlink and ReadDir.
+type FileRemover interface {
+	RemoveFile(path string) error
+}
+
 // Fetcher downloads a URL to a local file.
 type Fetcher interface {
 	Download(ctx context.Context, url, dest string) error
@@ -207,12 +226,15 @@ type Deps struct {
 	Getenv func(key string) string
 }
 
-// Dirs are the directories jig manages.
+// Dirs are the directories jig manages. Concurrent Apply calls sharing the
+// same Dirs are not supported.
 type Dirs struct {
 	// Base holds SDK-format tools, each under Base/<install_dir>, or Base/<sdk_dir>
 	// when InstallDir is empty.
 	Base string
-	// Bin holds installed binaries.
+	// Bin holds installed binaries. On Windows, Apply sweeps stale
+	// *.jig-old.* backup binaries from Bin before starting actions.
+	// Concurrent Apply calls sharing the same Dirs are not supported.
 	Bin string
 	// Cache holds downloads while they are installed. It must be on the
 	// same filesystem as Base so SDK directories can be moved into place.

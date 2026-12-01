@@ -7,6 +7,7 @@ package host
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -105,6 +106,37 @@ func TestFSExistsLstatConformance(t *testing.T) {
 	}
 }
 
+func TestFSReadDir(t *testing.T) {
+	dir := t.TempDir()
+	fsys := FS{}
+	if err := fsys.WriteFile(filepath.Join(dir, "b"), []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.WriteFile(filepath.Join(dir, "a"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fsys.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+		if _, err := entry.Info(); err != nil {
+			t.Errorf("Info(%s) = %v", entry.Name(), err)
+		}
+	}
+	if want := []string{"a", "b", "sub"}; !slices.Equal(names, want) {
+		t.Errorf("ReadDir names = %v, want %v", names, want)
+	}
+	if _, err := fsys.ReadDir(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing ReadDir = %v, want ErrNotExist", err)
+	}
+}
+
 func TestFSSymlink(t *testing.T) {
 	dir := t.TempDir()
 	fsys := FS{}
@@ -130,6 +162,39 @@ func TestFSSymlink(t *testing.T) {
 	}
 	if !fsys.Exists(target) {
 		t.Fatal("Remove removed symlink target")
+	}
+}
+
+func TestFSRemoveFile(t *testing.T) {
+	dir := t.TempDir()
+	fsys := FS{}
+	file := filepath.Join(dir, "file")
+	if err := fsys.WriteFile(file, []byte("data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.RemoveFile(file); err != nil {
+		t.Fatal(err)
+	}
+	if fsys.Exists(file) {
+		t.Error("regular file still exists after RemoveFile")
+	}
+	if err := fsys.RemoveFile(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("RemoveFile(missing) = %v, want fs.ErrNotExist", err)
+	}
+
+	link := filepath.Join(dir, "link")
+	target := filepath.Join(dir, "target")
+	if err := fsys.WriteFile(target, []byte("target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := fsys.RemoveFile(link); err != nil {
+		t.Fatal(err)
+	}
+	if !fsys.Exists(target) {
+		t.Error("RemoveFile removed symlink target")
 	}
 }
 
