@@ -839,6 +839,108 @@ func TestRemoveToolDeletesSDKDirectory(t *testing.T) {
 	}
 }
 
+func TestRemoveToolDeletesSDKArchiveRootDirectoryAndPreservesBase(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("symlink=%v", symlink), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			j := newJig(t, env, _linux)
+			asset := manifest.Asset{
+				URL:           "https://example.com/mytool-{version}.zip",
+				ArchiveFormat: manifest.FormatSDK,
+				BinaryName:    "mytool",
+				SDKDir:        manifest.ArchiveRoot,
+				InstallDir:    "mytool",
+				BinaryPath:    "mytool",
+				SymlinkBin:    symlink,
+			}
+			tool := manifest.Tool{
+				Version:       "1.0.0",
+				Platforms:     map[string]manifest.Asset{"linux_amd64": asset},
+				VerifyCommand: []string{"mytool", "--version"},
+				VerifyPattern: "mytool {version}",
+			}
+
+			dest := j.SDKPath(asset)
+			target := filepath.Join(dest, "mytool")
+			env.FS.Seed(target, []byte("mytool 1.0.0"), 0o755)
+			env.FS.Seed(filepath.Join(dest, "package.json"), []byte("{}"), 0)
+			otherFile := filepath.Join(_dirs.Base, "other", "keep")
+			env.FS.Seed(otherFile, []byte("keep"), 0)
+
+			verifyTarget := target
+			if symlink {
+				if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				binLink := filepath.Join(_dirs.Bin, "mytool")
+				if err := env.FS.Symlink(target, binLink); err != nil {
+					t.Fatal(err)
+				}
+				verifyTarget = binLink
+			}
+
+			env.Runner.Stub(jig.CommandResult{Stdout: "mytool 1.0.0"}, verifyTarget, "--version")
+			statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"mytool": tool}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := j.Apply(t.Context(), j.PlanRemove(statuses, jig.RemoveOptions{}), nil)
+			if err != nil || results.Err() != nil {
+				t.Fatalf("Apply() = %v, %v", err, results.Err())
+			}
+			if env.FS.Exists(dest) {
+				t.Error("SDK directory still exists")
+			}
+			if symlink && env.FS.Exists(filepath.Join(_dirs.Bin, "mytool")) {
+				t.Error("bin symlink still exists")
+			}
+			if !env.FS.Exists(_dirs.Base) || !env.FS.Exists(otherFile) {
+				t.Error("Dirs.Base or sibling tool directory was removed")
+			}
+		})
+	}
+}
+
+// Status does not validate the manifest, so an archive-root SDK without
+// install_dir can reach removal; it must never delete Dirs.Base.
+func TestRemoveToolRefusesToDeleteDirsBase(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	asset := manifest.Asset{
+		URL:           "https://example.com/mytool-{version}.zip",
+		ArchiveFormat: manifest.FormatSDK,
+		BinaryName:    "mytool",
+		SDKDir:        manifest.ArchiveRoot,
+		BinaryPath:    "mytool",
+	}
+	tool := manifest.Tool{
+		Version:       "1.0.0",
+		Platforms:     map[string]manifest.Asset{"linux_amd64": asset},
+		VerifyCommand: []string{"mytool", "--version"},
+		VerifyPattern: "mytool {version}",
+	}
+	bin := filepath.Join(_dirs.Base, "mytool")
+	env.FS.Seed(bin, []byte("mytool 1.0.0"), 0o755)
+	otherFile := filepath.Join(_dirs.Base, "other", "keep")
+	env.FS.Seed(otherFile, []byte("keep"), 0)
+	env.Runner.Stub(jig.CommandResult{Stdout: "mytool 1.0.0"}, bin, "--version")
+
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"mytool": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), j.PlanRemove(statuses, jig.RemoveOptions{}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := results.Err(); err == nil || !strings.Contains(err.Error(), "refusing to remove Dirs.Base") {
+		t.Fatalf("Apply() = %v, want refusal to remove Dirs.Base", err)
+	}
+	if !env.FS.Exists(bin) || !env.FS.Exists(otherFile) {
+		t.Error("files under Dirs.Base were removed")
+	}
+}
+
 func TestApplyDoesNotRetryExtraByDefault(t *testing.T) {
 	env := jigtest.NewEnv()
 	f := newFakes()

@@ -269,3 +269,113 @@ func TestResolveLeavesInstallDirUnchanged(t *testing.T) {
 		t.Errorf("resolved paths = SDKDir %q, BinaryPath %q", resolved.SDKDir, resolved.BinaryPath)
 	}
 }
+
+func TestValidateAcceptsSDKArchiveRootWithInstallDir(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		tool := manifest.Tool{
+			Version: "2.1.0",
+			Platforms: map[string]manifest.Asset{
+				"windows_amd64": {
+					URL:           "https://example.com/mytool-{version}.zip",
+					ArchiveFormat: manifest.FormatSDK,
+					BinaryName:    "mytool.exe",
+					SDKDir:        manifest.ArchiveRoot,
+					InstallDir:    "mytool",
+					BinaryPath:    "mytool.exe",
+					SymlinkBin:    symlink,
+					SHA256:        _sha,
+				},
+			},
+			VerifyCommand: []string{"mytool.exe", "--version"},
+			VerifyPattern: "mytool {version}",
+		}
+		m := &manifest.Manifest{Tools: map[string]manifest.Tool{"mytool": tool}}
+		if err := m.Validate(); err != nil {
+			t.Fatalf("Validate(symlink=%v) = %v", symlink, err)
+		}
+	}
+}
+
+func TestValidateRejectsSDKArchiveRootEdgeCases(t *testing.T) {
+	tests := []struct {
+		name   string
+		modify func(*manifest.Asset)
+		want   string
+	}{
+		{
+			name: "archive root without install_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = manifest.ArchiveRoot
+				a.BinaryPath = "mytool"
+			},
+			want: `sdk_dir "." (the archive root) requires install_dir`,
+		},
+		{
+			name: "archive root on non-sdk format",
+			modify: func(a *manifest.Asset) {
+				a.SDKDir = manifest.ArchiveRoot
+				a.InstallDir = "mytool"
+			},
+			want: `sdk_dir only applies to archive_format "sdk"`,
+		},
+		{
+			name: "empty sdk_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = ""
+				a.InstallDir = "mytool"
+			},
+			want: "sdk_dir",
+		},
+		{
+			name: "dotdot sdk_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = ".."
+				a.InstallDir = "mytool"
+			},
+			want: "sdk_dir",
+		},
+		{
+			name: "dot-slash sdk_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = "./"
+				a.InstallDir = "mytool"
+			},
+			want: "sdk_dir",
+		},
+		{
+			name: "absolute sdk_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = "/x"
+				a.InstallDir = "mytool"
+			},
+			want: "sdk_dir",
+		},
+		{
+			name: "escaping sdk_dir",
+			modify: func(a *manifest.Asset) {
+				a.ArchiveFormat = manifest.FormatSDK
+				a.SDKDir = "a/../.."
+				a.InstallDir = "mytool"
+			},
+			want: "sdk_dir",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tool := validTool()
+			asset := tool.Platforms["linux_amd64"]
+			tt.modify(&asset)
+			tool.Platforms["linux_amd64"] = asset
+			m := &manifest.Manifest{Tools: map[string]manifest.Tool{"tool": tool}}
+			err := m.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Validate() = %v, want error containing %q", err, tt.want)
+			}
+		})
+	}
+}

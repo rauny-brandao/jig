@@ -2643,3 +2643,197 @@ func TestApplyWorksWithAStrictRemove(t *testing.T) {
 		t.Fatalf("Apply() with a strict Remove failed: %v", err)
 	}
 }
+
+func TestValidateSDKArchiveRootRequiresInstallDir(t *testing.T) {
+	j := newJig(t, jigtest.NewEnv(), _linux)
+	m := manifestOf(map[string]manifest.Tool{
+		"mytool": {
+			Version: "1.0.0",
+			Platforms: map[string]manifest.Asset{
+				"linux_amd64": {
+					URL:           "https://example.com/mytool-1.0.0.zip",
+					ArchiveFormat: manifest.FormatSDK,
+					BinaryName:    "mytool",
+					SDKDir:        manifest.ArchiveRoot,
+					BinaryPath:    "mytool",
+					SHA256:        digest([]byte("x")),
+				},
+			},
+			VerifyCommand: []string{"mytool", "--version"},
+		},
+	})
+	if err := j.Validate(m); err == nil || !strings.Contains(err.Error(), `sdk_dir "." (the archive root) requires install_dir`) {
+		t.Fatalf("Validate() = %v, want archive root requires install_dir error", err)
+	}
+}
+
+func TestApplyInstallsSDKArchiveRootWithoutSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	windows := manifest.Platform{OS: "windows", Arch: "amd64"}
+	j := newJig(t, env, windows)
+	body := []byte("root sdk archive")
+	env.Fetcher.Serve("https://example.com/mytool-1.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"mytool.exe":        {Data: []byte("mytool 1.0.0"), Mode: 0o755},
+		"package.json":      {Data: []byte(`{"name":"mytool"}`)},
+		"assets/logo.png":   {Data: []byte("png")},
+		"native/addon.node": {Data: []byte("node")},
+	})
+	asset := manifest.Asset{
+		URL:           "https://example.com/mytool-{version}.zip",
+		ArchiveFormat: manifest.FormatSDK,
+		BinaryName:    "mytool.exe",
+		SDKDir:        manifest.ArchiveRoot,
+		InstallDir:    "mytool",
+		BinaryPath:    "mytool.exe",
+		SHA256:        digest(body),
+	}
+	tool := manifest.Tool{
+		Version:       "1.0.0",
+		Platforms:     map[string]manifest.Asset{windows.Key(): asset},
+		VerifyCommand: []string{"mytool.exe", "--version"},
+		VerifyPattern: "mytool {version}",
+	}
+	m := manifestOf(map[string]manifest.Tool{"mytool": tool})
+
+	results, _ := install(t, j, m)
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	dest := filepath.Join(_dirs.Base, "mytool")
+	wantFiles := []string{
+		filepath.Join(dest, "assets", "logo.png"),
+		filepath.Join(dest, "mytool.exe"),
+		filepath.Join(dest, "native", "addon.node"),
+		filepath.Join(dest, "package.json"),
+	}
+	if got := env.FS.Files(_dirs.Base); !slices.Equal(got, wantFiles) {
+		t.Errorf("Base files = %v, want %v", got, wantFiles)
+	}
+	if got := env.FS.Files(_dirs.Cache); len(got) != 0 {
+		t.Errorf("Cache files remain after install: %v", got)
+	}
+	wantBin := filepath.Join(dest, "mytool.exe")
+	if got := j.BinaryPath(asset); got != wantBin {
+		t.Errorf("BinaryPath = %q, want %q", got, wantBin)
+	}
+	if got := j.PathDirs(m); !slices.Contains(got, dest) {
+		t.Errorf("PathDirs = %v, want to contain %q", got, dest)
+	}
+
+	env.Runner.Stub(jig.CommandResult{Stdout: "mytool 1.0.0"}, wantBin, "--version")
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statuses[0].State != jig.StateOK {
+		t.Errorf("status = %s, want ok", statuses[0].State)
+	}
+}
+
+func TestApplyInstallsSDKArchiveRootWithBinSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	windows := manifest.Platform{OS: "windows", Arch: "amd64"}
+	j := newJig(t, env, windows)
+	body := []byte("root sdk symlink archive")
+	env.Fetcher.Serve("https://example.com/mytool-1.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"mytool.exe":   {Data: []byte("mytool 1.0.0"), Mode: 0o755},
+		"package.json": {Data: []byte(`{"name":"mytool"}`)},
+	})
+	asset := manifest.Asset{
+		URL:           "https://example.com/mytool-{version}.zip",
+		ArchiveFormat: manifest.FormatSDK,
+		BinaryName:    "mytool.exe",
+		SDKDir:        manifest.ArchiveRoot,
+		InstallDir:    "mytool",
+		BinaryPath:    "mytool.exe",
+		SymlinkBin:    true,
+		SHA256:        digest(body),
+	}
+	tool := manifest.Tool{
+		Version:       "1.0.0",
+		Platforms:     map[string]manifest.Asset{windows.Key(): asset},
+		VerifyCommand: []string{"mytool.exe", "--version"},
+		VerifyPattern: "mytool {version}",
+	}
+	m := manifestOf(map[string]manifest.Tool{"mytool": tool})
+
+	results, _ := install(t, j, m)
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+	binLink := filepath.Join(_dirs.Bin, "mytool.exe")
+	wantTarget := filepath.Join(_dirs.Base, "mytool", "mytool.exe")
+	if target, ok := env.FS.Link(binLink); !ok {
+		t.Fatal("bin symlink was not created")
+	} else if target != wantTarget {
+		t.Errorf("symlink target = %q, want %q", target, wantTarget)
+	}
+	if data, err := env.FS.ReadFile(binLink); err != nil || string(data) != "mytool 1.0.0" {
+		t.Fatalf("ReadFile(bin symlink) = %q, %v", data, err)
+	}
+}
+
+func TestApplyUpgradesSDKArchiveRoot(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	bodyV1 := []byte("root sdk v1")
+	bodyV2 := []byte("root sdk v2")
+	env.Fetcher.Serve("https://example.com/mytool-1.0.0.zip", bodyV1)
+	env.Fetcher.Serve("https://example.com/mytool-2.0.0.zip", bodyV2)
+	env.Extractor.Register(bodyV1, map[string]jigtest.File{
+		"mytool":       {Data: []byte("mytool 1.0.0"), Mode: 0o755},
+		"old-only.txt": {Data: []byte("old")},
+	})
+	env.Extractor.Register(bodyV2, map[string]jigtest.File{
+		"mytool":       {Data: []byte("mytool 2.0.0"), Mode: 0o755},
+		"new-only.txt": {Data: []byte("new")},
+	})
+	asset1 := manifest.Asset{URL: "https://example.com/mytool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "mytool", SDKDir: manifest.ArchiveRoot, InstallDir: "mytool", BinaryPath: "mytool", SHA256: digest(bodyV1)}
+	asset2 := asset1
+	asset2.SHA256 = digest(bodyV2)
+	tool1 := manifest.Tool{Version: "1.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset1}, VerifyCommand: []string{"mytool", "--version"}, VerifyPattern: "mytool {version}"}
+	tool2 := tool1
+	tool2.Version = "2.0.0"
+	tool2.Platforms = map[string]manifest.Asset{"linux_amd64": asset2}
+
+	if results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"mytool": tool1})); results.Err() != nil {
+		t.Fatal(results.Err())
+	}
+	if results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"mytool": tool2})); results.Err() != nil {
+		t.Fatal(results.Err())
+	}
+
+	dest := filepath.Join(_dirs.Base, "mytool")
+	want := []string{filepath.Join(dest, "mytool"), filepath.Join(dest, "new-only.txt")}
+	if got := env.FS.Files(dest); !slices.Equal(got, want) {
+		t.Errorf("upgraded SDK files = %v, want %v", got, want)
+	}
+	if env.FS.Exists(dest+".jig-new") || env.FS.Exists(dest+".jig-old") {
+		t.Error("SDK staging leftovers remain after upgrade")
+	}
+}
+
+func TestApplyMissingSDKArchiveRootExecutableLeavesPreviousBehind(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	dest := filepath.Join(_dirs.Base, "mytool")
+	prevBin := filepath.Join(dest, "mytool")
+	env.FS.Seed(prevBin, []byte("mytool 1.0.0"), 0o755)
+
+	body := []byte("missing root executable")
+	env.Fetcher.Serve("https://example.com/mytool-2.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"package.json": {Data: []byte(`{"name":"mytool"}`)},
+	})
+	asset := manifest.Asset{URL: "https://example.com/mytool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "mytool", SDKDir: manifest.ArchiveRoot, InstallDir: "mytool", BinaryPath: "mytool", SHA256: digest(body)}
+	tool := manifest.Tool{Version: "2.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"mytool", "--version"}}
+
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"mytool": tool}))
+	if err := results.Err(); err == nil || !strings.Contains(err.Error(), `archive root has no executable "mytool"`) {
+		t.Fatalf("Apply() = %v, want archive root missing executable error", err)
+	}
+	assertBinary(t, env, prevBin, "mytool 1.0.0")
+}

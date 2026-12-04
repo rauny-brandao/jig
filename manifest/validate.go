@@ -107,7 +107,12 @@ func (a Asset) problems() []error {
 
 	switch a.ArchiveFormat {
 	case FormatSDK:
-		if !check.IsLocalPath(a.SDKDir) {
+		switch {
+		case a.SDKDir == ArchiveRoot:
+			if a.InstallDir == "" {
+				fail("sdk_dir %q (the archive root) requires install_dir", ArchiveRoot)
+			}
+		case !check.IsLocalPath(a.SDKDir):
 			fail("sdk_dir %q must be a relative path inside the archive", a.SDKDir)
 		}
 	case FormatBinary:
