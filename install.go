@@ -189,6 +189,9 @@ func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string
 	}
 	src := filepath.Join(extracted, filepath.FromSlash(asset.SDKDir))
 	if !j.deps.FS.Exists(src) {
+		if asset.SDKDir == manifest.ArchiveRoot {
+			return "", errors.New("archive root is empty")
+		}
 		return "", fmt.Errorf("archive has no %q directory", asset.SDKDir)
 	}
 
@@ -196,6 +199,9 @@ func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string
 		relBin := j.sdkRelBinaryPath(asset)
 		binary := filepath.Join(src, relBin)
 		if !j.deps.FS.Exists(binary) {
+			if asset.SDKDir == manifest.ArchiveRoot {
+				return "", fmt.Errorf("archive root has no executable %q", filepath.ToSlash(relBin))
+			}
 			return "", fmt.Errorf("archive SDK %q has no executable %q", asset.SDKDir, filepath.ToSlash(relBin))
 		}
 	}
@@ -214,7 +220,7 @@ func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string
 		return "", fmt.Errorf("create %s: %w", filepath.Dir(dest), err)
 	}
 	if err := j.deps.FS.Rename(src, staging); err != nil {
-		return "", fmt.Errorf("stage %s beside destination: %w", asset.SDKDir, err)
+		return "", fmt.Errorf("stage %s beside destination: %w", sdkLabel(asset.SDKDir), err)
 	}
 
 	backup := dest + ".jig-old"
@@ -238,7 +244,7 @@ func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string
 		if restoreErr != nil {
 			err = errors.Join(err, fmt.Errorf("restore previous %s: %w", dest, restoreErr))
 		}
-		return "", fmt.Errorf("move %s into place: %w", asset.SDKDir, err)
+		return "", fmt.Errorf("move %s into place: %w", sdkLabel(asset.SDKDir), err)
 	}
 
 	if asset.SymlinkBin {
@@ -267,6 +273,13 @@ func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string
 
 	_ = j.removeIfExists(backup)
 	return dest, nil
+}
+
+func sdkLabel(sdkDir string) string {
+	if sdkDir == manifest.ArchiveRoot {
+		return "archive root"
+	}
+	return sdkDir
 }
 
 // rollbackSDK restores the previous SDK after a symlink operation fails.

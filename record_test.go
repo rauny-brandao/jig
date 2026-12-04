@@ -366,6 +366,41 @@ func TestPlanRemoveRecordedRemovesRelocatableSDKDirectoryAndSymlink(t *testing.T
 	}
 }
 
+func TestPlanRemoveRecordedRemovesSDKArchiveRootDirectoryAndSymlink(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+	body := []byte("recorded root sdk")
+	env.Fetcher.Serve("https://example.com/mytool-1.0.0.zip", body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"mytool":       {Data: []byte("mytool 1.0.0"), Mode: 0o755},
+		"package.json": {Data: []byte("{}")},
+	})
+	asset := manifest.Asset{URL: "https://example.com/mytool-{version}.zip", ArchiveFormat: manifest.FormatSDK, BinaryName: "mytool", SDKDir: manifest.ArchiveRoot, InstallDir: "mytool", BinaryPath: "mytool", SymlinkBin: true, SHA256: digest(body)}
+	tool := manifest.Tool{Version: "1.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset}, VerifyCommand: []string{"mytool", "--version"}, VerifyPattern: "mytool {version}"}
+	m := manifestOf(map[string]manifest.Tool{"mytool": tool})
+
+	applyPlan(t, j, j.Plan(mustStatus(t, j, m), jig.PlanOptions{}))
+	dest := j.SDKPath(asset)
+	binLink := filepath.Join(_dirs.Bin, "mytool")
+	otherFile := filepath.Join(_dirs.Base, "other", "keep")
+	env.FS.Seed(otherFile, []byte("keep"), 0)
+
+	plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyPlan(t, j, plan)
+	if env.FS.Exists(dest) {
+		t.Error("recorded SDK directory still exists")
+	}
+	if env.FS.Exists(binLink) {
+		t.Error("recorded SDK bin symlink still exists")
+	}
+	if !env.FS.Exists(_dirs.Base) || !env.FS.Exists(otherFile) {
+		t.Error("Dirs.Base or sibling tool directory was removed")
+	}
+}
+
 func TestPlanRemoveRecordedRemovesWhatTheManifestDropped(t *testing.T) {
 	env := jigtest.NewEnv()
 	f := newFakes()

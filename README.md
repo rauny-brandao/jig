@@ -175,7 +175,7 @@ if err != nil {
 
 Additional `tools` fields:
 - `extra_binaries` installs more files from the same archive (for example `uvx` next to `uv`).
-- `sdk_dir` with `archive_format: sdk` keeps a whole SDK directory intact under `Dirs.Base`.
+- `sdk_dir` with `archive_format: sdk` keeps a whole SDK directory intact under `Dirs.Base`; `"."` installs the archive root and requires `install_dir`.
 - `install_dir` gives an SDK directory a stable name under `Dirs.Base` instead of using `sdk_dir`.
 - `binary_path` selects the executable at a path inside the archive for archive formats, or inside the SDK directory for `archive_format: sdk` (default `bin/<binary_name>`).
 - `symlink_bin: true` exposes an SDK executable through `Dirs.Bin/<binary_name>` as a symlink. On Windows, creating symlinks requires Developer Mode or `SeCreateSymbolicLinkPrivilege`; binaries run through a symlink must resolve their own real path to locate sibling files.

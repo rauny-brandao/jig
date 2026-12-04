@@ -17,6 +17,10 @@ import (
 // VersionPlaceholder is replaced with a tool's version in asset URLs and paths.
 const VersionPlaceholder = "{version}"
 
+// ArchiveRoot is the SDKDir value that installs the archive's root directory
+// rather than a subdirectory inside it. It requires InstallDir.
+const ArchiveRoot = "."
+
 // Format says how a downloaded asset is unpacked.
 type Format string
 
@@ -98,10 +102,13 @@ type Asset struct {
 	// ExtraBinaries are further slash-separated archive paths installed
 	// next to the main binary under their base names; may contain {version}.
 	ExtraBinaries []string `yaml:"extra_binaries,omitempty" json:"extra_binaries,omitempty"`
-	// SDKDir is the archive directory kept intact for FormatSDK.
+	// SDKDir is the archive directory kept intact for FormatSDK, or
+	// ArchiveRoot (".") to install the archive root itself. When SDKDir is
+	// ArchiveRoot, InstallDir is required.
 	SDKDir string `yaml:"sdk_dir,omitempty" json:"sdk_dir,omitempty"`
 	// InstallDir is the directory name under Dirs.Base where a FormatSDK
-	// archive's SDKDir is installed. When empty, SDKDir is used.
+	// archive's SDKDir is installed. When empty, SDKDir is used (unless
+	// SDKDir is ArchiveRoot, which requires InstallDir).
 	InstallDir string `yaml:"install_dir,omitempty" json:"install_dir,omitempty"`
 	// SymlinkBin, for FormatSDK, exposes the installed binary through a
 	// symlink in Dirs.Bin named BinaryName pointing to the executable inside
