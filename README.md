@@ -168,6 +168,8 @@ if err != nil {
 }
 ```
 
+`Extractor.Calls()[i].Info` shows the tool name, pinned version, and resolved asset for an extraction performed by `jig.AssetExtractor`.
+
 Use `jigtest.SeedRecord` to populate an install record and `jigtest.ReadRecord` to inspect one in tests:
 
 ```go
@@ -235,6 +237,9 @@ Pass options to `jig.New`:
   transient HTTP and network failures; extra installs retry only with a custom `ShouldRetry`.
   Checksum, hook, unsafe archive, unknown-kind and caller-cancellation failures always fail fast.
   Retry progress is reported by `jig.EventRetrying`.
+- Implement `jig.AssetExtractor` on `Deps.Extractor` to choose extraction policy per tool;
+  `ExtractInfo` contains the tool name, pinned version (empty for unpinned tools), and resolved asset.
+  `host.Deps()` remains strict and does not add a per-tool policy.
 
 After creating a Jig, `j.PathDirs(m)` lists `Dirs.Bin` and platform-applicable,
 non-symlinked SDK binary directories for `PATH`.

@@ -22,11 +22,13 @@ type File struct {
 	Mode fs.FileMode
 }
 
-// ExtractCall records one call to Extractor.Extract.
+// ExtractCall records one call to Extractor.Extract or ExtractAsset.
 type ExtractCall struct {
 	ArchivePath string
 	Format      manifest.Format
 	DestDir     string
+	// Info identifies the tool asset. It is zero for Extract calls.
+	Info jig.ExtractInfo
 }
 
 // Extractor unpacks fake archives. An archive is identified by its exact
@@ -38,7 +40,7 @@ type Extractor struct {
 	calls []ExtractCall
 }
 
-var _ jig.Extractor = (*Extractor)(nil)
+var _ jig.AssetExtractor = (*Extractor)(nil)
 
 // NewExtractor returns an Extractor that reads and writes fsys.
 func NewExtractor(fsys jig.FS) *Extractor {
@@ -57,17 +59,32 @@ func (e *Extractor) Register(archive []byte, files map[string]File) {
 func (e *Extractor) Calls() []ExtractCall {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return slices.Clone(e.calls)
+	calls := slices.Clone(e.calls)
+	for i := range calls {
+		calls[i].Info.Asset.ExtraBinaries = slices.Clone(calls[i].Info.Asset.ExtraBinaries)
+	}
+	return calls
 }
 
 // Extract implements jig.Extractor.
 func (e *Extractor) Extract(archivePath string, format manifest.Format, destDir string) ([]string, error) {
+	return e.extract(jig.ExtractInfo{}, archivePath, format, destDir)
+}
+
+// ExtractAsset implements jig.AssetExtractor.
+func (e *Extractor) ExtractAsset(info jig.ExtractInfo, archivePath string, format manifest.Format, destDir string) ([]string, error) {
+	return e.extract(info, archivePath, format, destDir)
+}
+
+func (e *Extractor) extract(info jig.ExtractInfo, archivePath string, format manifest.Format, destDir string) ([]string, error) {
 	data, err := e.fs.ReadFile(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("jigtest: read archive: %w", err)
 	}
+	callInfo := info
+	callInfo.Asset.ExtraBinaries = slices.Clone(info.Asset.ExtraBinaries)
 	e.mu.Lock()
-	e.calls = append(e.calls, ExtractCall{ArchivePath: archivePath, Format: format, DestDir: destDir})
+	e.calls = append(e.calls, ExtractCall{ArchivePath: archivePath, Format: format, DestDir: destDir, Info: callInfo})
 	tree, ok := e.trees[string(data)]
 	e.mu.Unlock()
 	if !ok {

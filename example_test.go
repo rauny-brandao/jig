@@ -13,11 +13,35 @@ import (
 	"path/filepath"
 
 	"github.com/rauny-brandao/jig"
+	"github.com/rauny-brandao/jig/archive"
 	"github.com/rauny-brandao/jig/host"
 	"github.com/rauny-brandao/jig/jigtest"
 	"github.com/rauny-brandao/jig/kinds"
 	"github.com/rauny-brandao/jig/manifest"
 )
+
+type vmAssetExtractor struct {
+	archive.Extractor
+}
+
+func (e vmAssetExtractor) ExtractAsset(info jig.ExtractInfo, archivePath string, format manifest.Format, destDir string) ([]string, error) {
+	extractor := e.Extractor
+	if info.Name == "vm" {
+		extractor = archive.Extractor{AbsoluteSymlinks: archive.AbsoluteSymlinkFunc(func(entry, target string) bool {
+			return entry == "rootfs/bin/sh" && target == "/bin/busybox"
+		})}
+	}
+	return extractor.Extract(archivePath, format, destDir)
+}
+
+// Scope extractor policy to the tools that need it. This policy is for a trusted
+// VM bundle whose host-installed executable paths do not traverse guest absolute
+// symlinks into host files.
+func ExampleAssetExtractor() {
+	deps := host.Deps()
+	deps.Extractor = vmAssetExtractor{}
+	_ = deps
+}
 
 // Install every tool and extra in a manifest that is missing or outdated.
 func Example() {

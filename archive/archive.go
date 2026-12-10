@@ -64,8 +64,10 @@ type Extractor struct {
 	// Allowed targets preserve POSIX slash separators on disk, including
 	// Windows. Allowed absolute symlinks point to host paths if followed on the
 	// host. Callers must not read through or chmod the extracted tree, must not
-	// attach this policy to jig.Deps for normal binary extraction, and must watch
-	// for directory symlinks aliasing an allowed subtree.
+	// set this policy on the jig.Deps.Extractor used for every tool, and must
+	// scope it to tools that need it with an AssetExtractor that picks an
+	// Extractor per ExtractInfo.Name. Watch for directory symlinks aliasing an
+	// allowed subtree.
 	//
 	// When nil, all absolute symlinks are rejected with ErrUnsafePath. Even
 	// when the policy allows one, duplicate symlinks, symlink ancestors, writes

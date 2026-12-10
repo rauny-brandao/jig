@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -115,6 +116,7 @@ func (j *Jig) installTool(ctx context.Context, action Action) (InstallInfo, erro
 		return InstallInfo{}, err
 	}
 
+	info := ExtractInfo{Name: action.Name, Version: action.To, Asset: asset}
 	var (
 		installedPath string
 		err           error
@@ -124,9 +126,9 @@ func (j *Jig) installTool(ctx context.Context, action Action) (InstallInfo, erro
 		installedPath = j.BinaryPath(asset)
 		err = j.place(ctx, download, installedPath)
 	case manifest.FormatSDK:
-		installedPath, err = j.installSDK(asset, download, work)
+		installedPath, err = j.installSDK(info, download, work)
 	default:
-		installedPath, err = j.installFromArchive(ctx, asset, download, work)
+		installedPath, err = j.installFromArchive(ctx, info, download, work)
 	}
 	if err != nil {
 		return InstallInfo{}, wrapNonDownloadError(err)
@@ -160,9 +162,20 @@ func (j *Jig) download(ctx context.Context, asset manifest.Asset, dest string) e
 	return nil
 }
 
-func (j *Jig) installFromArchive(ctx context.Context, asset manifest.Asset, archivePath, work string) (string, error) {
+// extract uses an optional per-tool extractor when the dependency provides one.
+func (j *Jig) extract(info ExtractInfo, archivePath string, format manifest.Format, destDir string) ([]string, error) {
+	if extractor, ok := j.deps.Extractor.(AssetExtractor); ok {
+		callbackInfo := info
+		callbackInfo.Asset.ExtraBinaries = slices.Clone(info.Asset.ExtraBinaries)
+		return extractor.ExtractAsset(callbackInfo, archivePath, format, destDir)
+	}
+	return j.deps.Extractor.Extract(archivePath, format, destDir)
+}
+
+func (j *Jig) installFromArchive(ctx context.Context, info ExtractInfo, archivePath, work string) (string, error) {
+	asset := info.Asset
 	extracted := filepath.Join(work, "extract")
-	if _, err := j.deps.Extractor.Extract(archivePath, asset.ArchiveFormat, extracted); err != nil {
+	if _, err := j.extract(info, archivePath, asset.ArchiveFormat, extracted); err != nil {
 		return "", fmt.Errorf("extract: %w", err)
 	}
 
@@ -182,9 +195,10 @@ func (j *Jig) installFromArchive(ctx context.Context, asset manifest.Asset, arch
 
 // installSDK stages the archive's SDK directory beside its destination,
 // replacing a previous copy atomically and restoring it if a swap fails.
-func (j *Jig) installSDK(asset manifest.Asset, archivePath, work string) (string, error) {
+func (j *Jig) installSDK(info ExtractInfo, archivePath, work string) (string, error) {
+	asset := info.Asset
 	extracted := filepath.Join(work, "extract")
-	if _, err := j.deps.Extractor.Extract(archivePath, sdkArchiveFormat(asset.URL), extracted); err != nil {
+	if _, err := j.extract(info, archivePath, sdkArchiveFormat(asset.URL), extracted); err != nil {
 		return "", fmt.Errorf("extract: %w", err)
 	}
 	src := filepath.Join(extracted, filepath.FromSlash(asset.SDKDir))
