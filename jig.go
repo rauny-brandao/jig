@@ -385,6 +385,20 @@ func (j *Jig) BinaryPath(asset manifest.Asset) string {
 	return filepath.Join(j.dirs.Bin, asset.BinaryName)
 }
 
+// binaryInstalled reports whether the asset's executable is present. A
+// symlinked SDK also requires the executable inside the SDK directory.
+func (j *Jig) binaryInstalled(asset manifest.Asset) bool {
+	if !j.deps.FS.Exists(j.BinaryPath(asset)) {
+		return false
+	}
+	if asset.ArchiveFormat == manifest.FormatSDK && asset.SymlinkBin {
+		if !j.deps.FS.Exists(j.sdkBinaryPath(asset)) {
+			return false
+		}
+	}
+	return true
+}
+
 // SDKPath returns where a FormatSDK asset's directory is installed.
 func (j *Jig) SDKPath(asset manifest.Asset) string {
 	return filepath.Join(j.dirs.Base, filepath.FromSlash(cmp.Or(asset.InstallDir, asset.SDKDir)))
@@ -553,13 +567,14 @@ func (j *Jig) kinds() []Kind { return slices.Sorted(maps.Keys(j.handlers)) }
 func (j *Jig) Env(m *manifest.Manifest) Env {
 	m = sourceOrEmpty(m)
 	return Env{
-		Runner:        j.deps.Runner,
-		FS:            j.deps.FS,
-		Platform:      j.platform,
-		Dirs:          j.dirs,
-		Getenv:        j.deps.Getenv,
-		ProbeTimeout:  j.probeTimeout,
-		MutateTimeout: j.mutateTimeout,
+		Runner:           j.deps.Runner,
+		FS:               j.deps.FS,
+		Platform:         j.platform,
+		Dirs:             j.dirs,
+		Getenv:           j.deps.Getenv,
+		ProbeTimeout:     j.probeTimeout,
+		MutateTimeout:    j.mutateTimeout,
+		commandsFromPath: j.commandsFromPath,
 		command: func(tool string) string {
 			if j.commandsFromPath {
 				return tool
@@ -568,6 +583,13 @@ func (j *Jig) Env(m *manifest.Manifest) Env {
 				return j.BinaryPath(asset)
 			}
 			return tool
+		},
+		managedBinary: func(tool string) (string, bool, bool) {
+			asset, err := m.Asset(tool, j.platform.Key())
+			if err != nil {
+				return "", false, false
+			}
+			return j.BinaryPath(asset), true, j.binaryInstalled(asset)
 		},
 		extra: m.Extra,
 	}

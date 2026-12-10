@@ -86,8 +86,12 @@ func (NodeRuntime) Install(ctx context.Context, env jig.Env, e manifest.Extra) e
 
 // Remove implements jig.Handler.
 func (h NodeRuntime) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	fnm, err := env.ManagedCommand("fnm")
+	if err != nil {
+		return err
+	}
 	return removeIfInstalled(ctx, h, env, e, func() error {
-		_, err := env.Mutate(ctx, nil, env.Command("fnm"), "uninstall", e.Param("channel"))
+		_, err := env.Mutate(ctx, nil, fnm, "uninstall", e.Param("channel"))
 		return err
 	})
 }
@@ -227,12 +231,16 @@ func npmTarballSlug(name string) string {
 
 // Remove implements jig.Handler.
 func (h NPMGlobal) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	fnm, err := env.ManagedCommand("fnm")
+	if err != nil {
+		return err
+	}
 	return removeIfInstalled(ctx, h, env, e, func() error {
 		channel, err := nodeChannel(env, e)
 		if err != nil {
 			return err
 		}
-		_, err = env.Mutate(ctx, nil, env.Command("fnm"), npmArgs(env, channel, "uninstall", "-g", e.Name)...)
+		_, err = env.Mutate(ctx, nil, fnm, npmArgs(env, channel, "uninstall", "-g", e.Name)...)
 		return err
 	})
 }

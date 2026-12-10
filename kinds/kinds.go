@@ -13,7 +13,9 @@
 //	jdk              a Java Development Kit          (via Coursier, cs)
 //
 // Detection never changes the machine, and removing an item that is already
-// gone reports jig.ErrNotInstalled.
+// gone reports jig.ErrNotInstalled. Each Remove asks jig.Env.ManagedCommand for
+// the tool it runs before probing or changing anything, so removing a recorded
+// extra never runs a parent tool jig does not manage.
 package kinds
 
 import (

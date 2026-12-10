@@ -126,6 +126,17 @@ uses the same record. `PlanRemoveRecorded`, `Record`, and `StatusRecorded` retur
 `jig.ErrNoRecord` until the first `Apply` writes the record. Record read or write failures from
 `Apply` wrap `jig.ErrRecordUpdate`, so callers can tell a record failure apart from context cancellation.
 
+> Each recorded extra also stores `managed_parents`: the tools in its `requires` closure, direct or through
+> other extras, that the manifest declared with an asset for the platform. When `PlanRemoveRecorded` removes
+> the extra, the built-in kinds run a listed parent only as jig's own binary: the recorded one, or the kept
+> one when the parent isn't recorded. If jig manages neither, the removal fails with an error wrapping
+> `jig.ErrNotManaged`, which callers can show as a warning. If the managed binary is gone, the removal is
+> skipped (`jig.ErrNotInstalled`). In both cases nothing runs and the entry leaves the record. Other
+> parents resolve as usual and may come from `PATH`, as every parent does under `jig.WithCommandsFromPath()`.
+> An empty list means the manifest left the parents unmanaged, and an entry written before the field existed
+> counts every parent as listed. Custom handlers can call `Env.ManagedCommand` instead of `Env.Command` to
+> follow the same rules.
+
 ### Keeping checksums current
 
 ```sh

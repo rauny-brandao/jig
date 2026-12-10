@@ -111,8 +111,11 @@ func (GcloudComponent) Install(ctx context.Context, env jig.Env, e manifest.Extr
 
 // Remove implements jig.Handler.
 func (h GcloudComponent) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	gcloud, err := env.ManagedCommand("gcloud")
+	if err != nil {
+		return err
+	}
 	return removeIfInstalled(ctx, h, env, e, func() error {
-		gcloud := env.Command("gcloud")
 		vars := []string(nil)
 		if env.Platform.OS == "windows" {
 			var err error

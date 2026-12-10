@@ -137,6 +137,67 @@ func calls(fake *jigtest.Env) []string {
 	return lines
 }
 
+func TestRecordedRemoveHandlersRejectMissingManagedParents(t *testing.T) {
+	for _, h := range kinds.Defaults() {
+		var parent string
+		var e manifest.Extra
+		switch h.Kind() {
+		case manifest.KindGhExtension:
+			parent, e = "gh", extra("gh-extension", "stack", map[string]string{"repo": "owner/repo"})
+		case manifest.KindGcloudComponent:
+			parent, e = "gcloud", extra("gcloud-component", "plugin", nil)
+		case manifest.KindUVTool:
+			parent, e = "uv", extra("uv-tool", "app", map[string]string{"source": "app"})
+		case manifest.KindUVPython:
+			parent, e = "uv", extra("uv-python", "python", map[string]string{"version": "3.14"})
+		case manifest.KindNodeRuntime:
+			parent, e = "fnm", extra("node-runtime", "node", map[string]string{"channel": "22"})
+		case manifest.KindNPMGlobal:
+			parent, e = "fnm", manifest.Extra{Kind: manifest.KindNPMGlobal, Name: "typescript", Requires: []string{"node"}}
+		case manifest.KindJDK:
+			parent, e = "cs", extra("jdk", "temurin:25", nil)
+		default:
+			t.Fatalf("no recorded-removal case for kind %s", h.Kind())
+		}
+		t.Run(string(h.Kind()), func(t *testing.T) {
+			env := jigtest.NewEnv()
+			recordPath := filepath.Join(_dirs.Base, "record.json")
+			j, err := jig.New(env.Deps(), _dirs, _linux, jig.WithHandlers(kinds.Defaults()...), jig.WithRecord(recordPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := jigtest.SeedRecord(env.FS, recordPath, []jig.RecordEntry{
+				{Name: e.Name, Kind: jig.Kind(h.Kind()), Extra: e, ManagedParents: []string{parent}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := j.Apply(t.Context(), plan, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, result := range results {
+				if result.Action.Name == e.Name {
+					found = true
+					if result.Skipped || !errors.Is(result.Err, jig.ErrNotManaged) {
+						t.Errorf("Remove(%s) result = %+v, want ErrNotManaged", h.Kind(), result)
+					}
+				}
+			}
+			if !found {
+				t.Errorf("Remove(%s) had no result for %s", h.Kind(), e.Name)
+			}
+			if got := env.Runner.Calls(); len(got) != 0 {
+				t.Errorf("Remove(%s) runner calls = %v, want none", h.Kind(), got)
+			}
+		})
+	}
+}
+
 func TestDefaultsCoverEveryKind(t *testing.T) {
 	var got []string
 	for _, h := range kinds.Defaults() {

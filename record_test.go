@@ -18,6 +18,7 @@ import (
 
 	"github.com/rauny-brandao/jig"
 	"github.com/rauny-brandao/jig/jigtest"
+	"github.com/rauny-brandao/jig/kinds"
 	"github.com/rauny-brandao/jig/manifest"
 )
 
@@ -97,8 +98,56 @@ func TestApplyRecordsWhatItInstalls(t *testing.T) {
 	if gh := byName["gh"]; gh.Kind != jig.KindTool || gh.Version != "2.0.0" || gh.Asset.BinaryName != "gh" || gh.Asset.URL != "https://example.com/gh/v2.0.0/gh_2.0.0.tar.gz" {
 		t.Errorf("gh entry = %+v, want the resolved asset at 2.0.0", gh)
 	}
-	if ts := byName["typescript"]; ts.Kind != "npm" || ts.Version != "5.0.0" || !slices.Equal(ts.Extra.Requires, []string{"node"}) || ts.Extra.Param("version") != "5.0.0" {
-		t.Errorf("typescript entry = %+v, want the extra at 5.0.0", ts)
+	if ts := byName["typescript"]; ts.Kind != "npm" || ts.Version != "5.0.0" || !slices.Equal(ts.Extra.Requires, []string{"node"}) || ts.Extra.Param("version") != "5.0.0" || !slices.Equal(ts.ManagedParents, []string{"fnm"}) {
+		t.Errorf("typescript entry = %+v, want the extra at 5.0.0 with fnm managed parent", ts)
+	}
+	if stack := byName["stack"]; !slices.Equal(stack.ManagedParents, []string{"gh"}) {
+		t.Errorf("stack managed_parents = %v, want [gh]", stack.ManagedParents)
+	}
+}
+
+func TestAdoptionRecordsTransitiveAndStandaloneManagedParents(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m := extrasManifest(env)
+	m.Extras = append(m.Extras, manifest.Extra{Kind: "ext", Name: "standalone"})
+	stubInstalled(env, filepath.Join(_dirs.Bin, "fnm"), "fnm", "1.0.0")
+	f.runtime.installed["node"] = ""
+	f.npm.installed["typescript"] = "5.0.0"
+	f.ext.installed["standalone"] = ""
+
+	statuses := mustStatus(t, j, m)
+	plan := j.Plan(statuses, jig.PlanOptions{Select: jig.Named("fnm", "node", "typescript", "standalone")})
+	if !plan.Empty() {
+		t.Fatalf("adoption plan = %v, want empty", actionNames(plan))
+	}
+	if _, err := j.Apply(t.Context(), plan, nil); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]jig.RecordEntry{}
+	for _, entry := range entries {
+		byName[entry.Name] = entry
+	}
+	if got := byName["node"].ManagedParents; !slices.Equal(got, []string{"fnm"}) {
+		t.Errorf("node managed_parents = %v, want [fnm]", got)
+	}
+	if got := byName["typescript"].ManagedParents; !slices.Equal(got, []string{"fnm"}) {
+		t.Errorf("typescript managed_parents = %v, want [fnm]", got)
+	}
+	if got := byName["standalone"].ManagedParents; got == nil || len(got) != 0 {
+		t.Errorf("standalone managed_parents = %v, want non-nil empty", got)
+	}
+	fnm, ok := byName["fnm"]
+	if !ok {
+		t.Fatal("record is missing fnm entry")
+	}
+	if fnm.ManagedParents != nil {
+		t.Errorf("fnm managed_parents = %v, want nil", fnm.ManagedParents)
 	}
 }
 
@@ -933,6 +982,748 @@ func TestStatusAndStatusRecordedParityAfterApply(t *testing.T) {
 		if !reflect.DeepEqual(live.Tool, rec.Tool) || !reflect.DeepEqual(live.Asset, rec.Asset) || !reflect.DeepEqual(live.Extra, rec.Extra) {
 			t.Errorf("%s manifest fields mismatch: live=%+v recorded=%+v", name, live, rec)
 		}
+	}
+}
+
+func TestRecordedParentResolutionScenarios(t *testing.T) {
+	stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+
+	t.Run("missing recorded binary", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		ghTool := archiveTool(env, "gh", "2.0.0")
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: ghTool.Platforms[_linux.Key()].Resolve("2.0.0")},
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, result := range results {
+			if result.Action.Name == "stack" {
+				found = true
+				if !result.Skipped {
+					t.Errorf("missing managed binary result = %+v, want skipped", result)
+				}
+			}
+		}
+		if !found {
+			t.Error("missing managed binary had no stack result")
+		}
+		if got := env.Runner.Calls(); len(got) != 0 {
+			t.Errorf("missing managed binary runner calls = %v, want none", got)
+		}
+		if got, err := j.Record(); err != nil || len(got) != 0 {
+			t.Errorf("record after missing binary = %+v, %v; want stack dropped", got, err)
+		}
+	})
+
+	t.Run("external empty list uses bare gh", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		list := "gh stack\tGitHub/gh-stack\tv1.0.0\n"
+		env.Runner.Stub(jig.CommandResult{Stdout: list}, "gh", "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, "gh", "extension", "remove", "GitHub/gh-stack")
+		plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyPlan(t, j, plan)
+		calls := env.Runner.Calls()
+		if len(calls) != 2 {
+			t.Errorf("external bare gh calls = %v, want list and remove", calls)
+		}
+		for _, call := range calls {
+			if len(call) == 0 || call[0] != "gh" {
+				t.Errorf("external bare gh executable = %v, want gh", call)
+			}
+		}
+	})
+
+	t.Run("legacy with recorded gh uses managed binary", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		ghTool := archiveTool(env, "gh", "2.0.0")
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		ghPath := filepath.Join(_dirs.Bin, "gh")
+		stubInstalled(env, ghPath, "gh", "2.0.0")
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: ghTool.Platforms[_linux.Key()].Resolve("2.0.0")},
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, ghPath, "extension", "remove", "GitHub/gh-stack")
+		plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyPlan(t, j, plan)
+		calls := env.Runner.Calls()
+		if len(calls) != 2 {
+			t.Errorf("legacy managed gh calls = %v, want managed list and remove", calls)
+		}
+		for _, call := range calls {
+			if len(call) == 0 || call[0] != ghPath {
+				t.Errorf("legacy managed gh executable = %v, want %s", call, ghPath)
+			}
+		}
+	})
+
+	t.Run("listed parent kept but not recorded uses kept managed binary", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		ghTool := archiveTool(env, "gh", "2.0.0")
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		ghPath := filepath.Join(_dirs.Bin, "gh")
+		stubInstalled(env, ghPath, "gh", "2.0.0")
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, ghPath, "extension", "remove", "GitHub/gh-stack")
+		keep := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}}
+		plan, err := j.PlanRemoveRecorded(keep, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyPlan(t, j, plan)
+		calls := env.Runner.Calls()
+		if len(calls) != 2 {
+			t.Fatalf("kept but unrecorded gh calls = %v, want list and remove", calls)
+		}
+		for _, call := range calls {
+			if len(call) == 0 || call[0] != ghPath {
+				t.Errorf("kept but unrecorded gh executable = %v, want %s", call, ghPath)
+			}
+		}
+	})
+
+	t.Run("listed recorded parent masks differing kept SDK asset", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		recordedGH := archiveTool(env, "gh", "2.0.0")
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		ghPath := filepath.Join(_dirs.Bin, "gh")
+		stubInstalled(env, ghPath, "gh", "2.0.0")
+		recordedAsset := recordedGH.Platforms[_linux.Key()].Resolve("2.0.0")
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: recordedAsset},
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, ghPath, "extension", "remove", "GitHub/gh-stack")
+		keepAsset := manifest.Asset{
+			ArchiveFormat: manifest.FormatSDK,
+			BinaryName:    "gh",
+			SDKDir:        "gh_{version}",
+		}
+		keep := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": {Version: "3.0.0", Platforms: map[string]manifest.Asset{_linux.Key(): keepAsset}}}}
+		plan, err := j.PlanRemoveRecorded(keep, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stackResult *jig.Result
+		for i := range results {
+			if results[i].Action.Name == "stack" {
+				stackResult = &results[i]
+				break
+			}
+		}
+		if stackResult == nil {
+			t.Fatal("recorded parent over kept SDK has no stack result")
+		}
+		if stackResult.Skipped || stackResult.Err != nil {
+			t.Errorf("recorded parent over kept SDK stack result = %+v, want succeeded", *stackResult)
+		}
+		calls := env.Runner.Calls()
+		if len(calls) != 2 {
+			t.Fatalf("recorded parent over kept SDK calls = %v, want list and remove", calls)
+		}
+		for _, call := range calls {
+			if len(call) == 0 || call[0] != ghPath {
+				t.Errorf("recorded parent executable = %v, want %s", call, ghPath)
+			}
+		}
+		if got := recordedNames(t, j); !slices.Equal(got, []string{"gh"}) {
+			t.Errorf("record after SDK mismatch removal = %v, want gh only", got)
+		}
+	})
+
+	t.Run("legacy without gh is not managed", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(results.Err(), jig.ErrNotManaged) {
+			t.Errorf("legacy no gh error = %v, want ErrNotManaged", results.Err())
+		}
+		if got := env.Runner.Calls(); len(got) != 0 {
+			t.Errorf("legacy no gh runner calls = %v, want none", got)
+		}
+	})
+
+	t.Run("unlisted parent now kept uses managed binary", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		ghTool := archiveTool(env, "gh", "2.0.0")
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		ghPath := filepath.Join(_dirs.Bin, "gh")
+		stubInstalled(env, ghPath, "gh", "2.0.0")
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, ghPath, "extension", "remove", "GitHub/gh-stack")
+		keep := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}}
+		plan, err := j.PlanRemoveRecorded(keep, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyPlan(t, j, plan)
+		if got := env.Runner.Calls(); len(got) != 2 || !strings.HasPrefix(strings.Join(got[0], " "), ghPath) {
+			t.Errorf("unlisted kept parent calls = %v, want managed gh", got)
+		}
+	})
+
+	t.Run("kept unsupported parent falls back to recorded asset", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		ghTool := archiveTool(env, "gh", "2.0.0")
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		ghPath := filepath.Join(_dirs.Bin, "gh")
+		stubInstalled(env, ghPath, "gh", "2.0.0")
+		ghAsset := ghTool.Platforms[_linux.Key()].Resolve("2.0.0")
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: ghAsset},
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, ghPath, "extension", "remove", "GitHub/gh-stack")
+		keptGH := ghTool
+		keptGH.Platforms = map[string]manifest.Asset{"darwin_arm64": ghAsset}
+		keep := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": keptGH}}
+		plan, err := j.PlanRemoveRecorded(keep, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyPlan(t, j, plan)
+		if got := env.Runner.Calls(); len(got) != 2 || !strings.HasPrefix(strings.Join(got[0], " "), ghPath) {
+			t.Errorf("unsupported kept parent calls = %v, want recorded managed gh", got)
+		}
+	})
+
+}
+
+func TestManagedCommandExceptionsOutsideRecordedRemoval(t *testing.T) {
+	env := jigtest.NewEnv()
+	ghTool := archiveTool(env, "gh", "2.0.0")
+	m := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}}
+
+	t.Run("manifest PlanRemove", func(t *testing.T) {
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		command, err := j.Env(m).ManagedCommand("gh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(_dirs.Bin, "gh")
+		if command != want {
+			t.Errorf("manifest ManagedCommand = %q, want %q", command, want)
+		}
+	})
+
+	t.Run("WithCommandsFromPath", func(t *testing.T) {
+		j := newJig(t, env, _linux, jig.WithCommandsFromPath(), jig.WithRecord(_recordPath))
+		command, err := j.Env(m).ManagedCommand("gh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if command != "gh" {
+			t.Errorf("PATH ManagedCommand = %q, want bare gh", command)
+		}
+	})
+}
+
+func TestManifestPlanRemoveFailureRetainsManagedParents(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		legacy bool
+	}{
+		{"no record yet", false},
+		{"legacy record entry", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			removeFailure := &removeErrHandler{fakeHandler: newFake("ext"), err: errors.New("remove failed")}
+			j := newJig(t, env, _linux, jig.WithHandlers(removeFailure), jig.WithRecord(_recordPath))
+			ghTool := archiveTool(env, "gh", "2.0.0")
+			stack := manifest.Extra{Kind: "ext", Name: "stack", Requires: []string{"gh"}}
+			m := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}, Extras: []manifest.Extra{stack}}
+			ghPath := filepath.Join(_dirs.Bin, "gh")
+			stubInstalled(env, ghPath, "gh", "2.0.0")
+			removeFailure.installed["stack"] = ""
+			if tt.legacy {
+				if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+					{Name: "stack", Kind: jig.Kind("ext"), Extra: stack},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statuses := mustStatus(t, j, m)
+			plan := j.PlanRemove(statuses, jig.RemoveOptions{Select: jig.Named("stack")})
+			results, err := j.Apply(t.Context(), plan, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if results.Err() == nil {
+				t.Fatal("Apply manifest removal succeeded, want remove failure")
+			}
+			entries, err := j.Record()
+			if err != nil {
+				t.Fatal(err)
+			}
+			byName := map[string]jig.RecordEntry{}
+			for _, entry := range entries {
+				byName[entry.Name] = entry
+			}
+			if got := byName["stack"].ManagedParents; !slices.Equal(got, []string{"gh"}) {
+				t.Errorf("stack ManagedParents after failed removal = %v, want [gh]", got)
+			}
+		})
+	}
+}
+
+type fsWithoutOptionalMethods struct{ jig.FS }
+
+func TestRecordedRemovalRetentionAndRawJSON(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+	ghTool := archiveTool(env, "gh", "2.0.0")
+	stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+	dash := manifest.Extra{Kind: manifest.KindGhExtension, Name: "dash", Requires: []string{"gh"}, Params: map[string]string{"repo": "owner/gh-dash"}}
+	ghPath := filepath.Join(_dirs.Bin, "gh")
+	stubInstalled(env, ghPath, "gh", "2.0.0")
+	if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+		{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: ghTool.Platforms[_linux.Key()].Resolve("2.0.0")},
+		{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+		{Name: "dash", Kind: jig.Kind(manifest.KindGhExtension), Extra: dash},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.Runner.Stub(jig.CommandResult{ExitCode: 1, Stderr: "gh list failed"}, ghPath, "extension", "list")
+	keep := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}}
+	plan, err := j.PlanRemoveRecorded(keep, jig.RemoveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]jig.Result{}
+	for _, result := range results {
+		found[result.Action.Name] = result
+	}
+	for _, name := range []string{"stack", "dash"} {
+		result, ok := found[name]
+		if !ok {
+			t.Errorf("retention has no %s result", name)
+			continue
+		}
+		if result.Err == nil || result.Skipped {
+			t.Errorf("retention %s result = %+v, want failed and not skipped", name, result)
+		}
+	}
+	entries, err := jigtest.ReadRecord(env.FS, _recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]jig.RecordEntry{}
+	for _, entry := range entries {
+		byName[entry.Name] = entry
+	}
+	entryStack, ok := byName["stack"]
+	if !ok {
+		t.Fatal("retained record is missing stack")
+	}
+	if got := entryStack.ManagedParents; !slices.Equal(got, []string{"gh"}) {
+		t.Errorf("stack retained managed_parents = %v, want [gh]", got)
+	}
+	entryDash, ok := byName["dash"]
+	if !ok {
+		t.Fatal("retained record is missing dash")
+	}
+	if entryDash.ManagedParents != nil {
+		t.Errorf("dash retained managed_parents = %v, want nil", entryDash.ManagedParents)
+	}
+	data, err := env.FS.ReadFile(_recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), "managed_parents"); got != 1 {
+		t.Errorf("raw record managed_parents count = %d, want 1; data=%s", got, data)
+	}
+}
+
+func TestRemovalExceptionsOutsideRecordedStrictness(t *testing.T) {
+	t.Run("WithCommandsFromPath recorded plan", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithCommandsFromPath(), jig.WithRecord(_recordPath))
+		stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+			{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, "gh", "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, "gh", "extension", "remove", "GitHub/gh-stack")
+		plan, err := j.PlanRemoveRecorded(nil, jig.RemoveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 1 || results[0].Skipped || results[0].Err != nil {
+			t.Errorf("PATH removal results = %+v, want one successful not skipped result", results)
+		}
+		if got := recordedNames(t, j); len(got) != 0 {
+			t.Errorf("record after PATH removal = %v, want empty", got)
+		}
+		wantCalls := [][]string{{"gh", "extension", "list"}, {"gh", "extension", "remove", "GitHub/gh-stack"}}
+		if got := env.Runner.Calls(); !reflect.DeepEqual(got, wantCalls) {
+			t.Errorf("PATH removal calls = %v, want %v", got, wantCalls)
+		}
+	})
+
+	t.Run("manifest plan remove undeclared gh uses bare gh", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: nil, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+		m := &manifest.Manifest{Extras: []manifest.Extra{stack}}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, "gh", "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, "gh", "extension", "remove", "GitHub/gh-stack")
+		statuses := mustStatus(t, j, m)
+		statusCalls := len(env.Runner.Calls())
+		plan := j.PlanRemove(statuses, jig.RemoveOptions{})
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 1 || results[0].Skipped || results[0].Err != nil {
+			t.Errorf("manifest undeclared gh results = %+v, want one successful not skipped result", results)
+		}
+		wantCalls := [][]string{{"gh", "extension", "list"}, {"gh", "extension", "remove", "GitHub/gh-stack"}}
+		calls := env.Runner.Calls()
+		if statusCalls > len(calls) || !reflect.DeepEqual(calls[statusCalls:], wantCalls) {
+			t.Errorf("manifest undeclared gh removal calls = %v after status, want %v", calls[statusCalls:], wantCalls)
+		}
+	})
+
+	t.Run("manifest plan remove deleted gh still uses managed binary", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+		ghTool := archiveTool(env, "gh", "2.0.0")
+		stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+		m := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}, Extras: []manifest.Extra{stack}}
+		ghPath := filepath.Join(_dirs.Bin, "gh")
+		stubInstalled(env, ghPath, "gh", "2.0.0")
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+		statuses := mustStatus(t, j, m)
+		statusCalls := len(env.Runner.Calls())
+		if err := env.FS.RemoveFile(ghPath); err != nil {
+			t.Fatal(err)
+		}
+		env.Runner.Stub(jig.CommandResult{}, ghPath, "extension", "remove", "GitHub/gh-stack")
+		plan := j.PlanRemove(statuses, jig.RemoveOptions{})
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stackResult *jig.Result
+		for i := range results {
+			if results[i].Action.Name == "stack" {
+				stackResult = &results[i]
+				break
+			}
+		}
+		if stackResult == nil || stackResult.Skipped || stackResult.Err != nil {
+			t.Errorf("manifest removed binary stack result = %+v, want successful and not skipped", stackResult)
+		}
+		wantCalls := [][]string{{ghPath, "extension", "list"}, {ghPath, "extension", "remove", "GitHub/gh-stack"}}
+		calls := env.Runner.Calls()
+		if statusCalls > len(calls) || !reflect.DeepEqual(calls[statusCalls:], wantCalls) {
+			t.Errorf("manifest removed binary removal calls = %v after status, want %v", calls[statusCalls:], wantCalls)
+		}
+	})
+
+	t.Run("hand-built plan uses bare gh", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}))
+		stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+		env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, "gh", "extension", "list")
+		env.Runner.Stub(jig.CommandResult{}, "gh", "extension", "remove", "GitHub/gh-stack")
+		plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpRemove, Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack}}}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 1 || results[0].Skipped || results[0].Err != nil {
+			t.Errorf("hand-built removal results = %+v, want one successful not skipped result", results)
+		}
+		wantCalls := [][]string{{"gh", "extension", "list"}, {"gh", "extension", "remove", "GitHub/gh-stack"}}
+		if got := env.Runner.Calls(); !reflect.DeepEqual(got, wantCalls) {
+			t.Errorf("hand-built removal calls = %v, want %v", got, wantCalls)
+		}
+	})
+}
+
+func TestRecordedManagedParentBrokenSymlinkIsMissing(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		wrapped bool
+	}{
+		{"jigtest FS", false},
+		{"FS wrapper", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			ghAsset := manifest.Asset{
+				ArchiveFormat: manifest.FormatSDK,
+				BinaryName:    "gh",
+				SDKDir:        "gh-sdk",
+				InstallDir:    "gh",
+				BinaryPath:    "bin/gh",
+				SymlinkBin:    true,
+			}
+			stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+			keep := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": {Version: "2.0.0", Platforms: map[string]manifest.Asset{_linux.Key(): ghAsset}}}}
+
+			deps := env.Deps()
+			if tt.wrapped {
+				deps.FS = fsWithoutOptionalMethods{FS: env.FS}
+			}
+			j, err := jig.New(deps, _dirs, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := env.FS.MkdirAll(_dirs.Bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			missing := filepath.Join(_dirs.Base, "gh", "bin", "gh")
+			if err := env.FS.Symlink(missing, filepath.Join(_dirs.Bin, "gh")); err != nil {
+				t.Fatal(err)
+			}
+			if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{
+				{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: ghAsset},
+				{Name: "stack", Kind: jig.Kind(manifest.KindGhExtension), Extra: stack, ManagedParents: []string{"gh"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := j.PlanRemoveRecorded(keep, jig.RemoveOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := j.Apply(t.Context(), plan, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, result := range results {
+				if result.Action.Name == "stack" {
+					found = true
+					if !result.Skipped {
+						t.Errorf("broken symlink result = %+v, want skipped", result)
+					}
+				}
+			}
+			if !found {
+				t.Error("broken symlink had no stack result")
+			}
+			if got := env.Runner.Calls(); len(got) != 0 {
+				t.Errorf("broken symlink runner calls = %v, want none", got)
+			}
+			if got := recordedNames(t, j); !slices.Equal(got, []string{"gh"}) {
+				t.Errorf("record after broken symlink = %v, want gh only", got)
+			}
+		})
+	}
+}
+
+func TestRecordingSortedManagedParentsAndEmptyClosure(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option(), jig.WithRecord(_recordPath))
+	m := &manifest.Manifest{
+		Tools: map[string]manifest.Tool{
+			"fnm": archiveTool(env, "fnm", "1.0.0"),
+			"gh":  archiveTool(env, "gh", "2.0.0"),
+			"uv":  archiveTool(env, "uv", "3.0.0"),
+		},
+		Extras: []manifest.Extra{
+			{Kind: "runtime", Name: "node", Requires: []string{"fnm"}},
+			{Kind: "ext", Name: "wide", Requires: []string{"uv", "node", "gh"}},
+			{Kind: "ext", Name: "standalone"},
+		},
+	}
+	if results, _ := applyAll(t, j, m); results.Err() != nil {
+		t.Fatal(results.Err())
+	}
+	entries, err := j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]jig.RecordEntry{}
+	for _, entry := range entries {
+		byName[entry.Name] = entry
+	}
+	if got := byName["wide"].ManagedParents; !slices.Equal(got, []string{"fnm", "gh", "uv"}) {
+		t.Errorf("wide managed_parents = %v, want [fnm gh uv]", got)
+	}
+	if got := byName["standalone"].ManagedParents; got == nil || len(got) != 0 {
+		t.Errorf("standalone managed_parents = %v, want non-nil empty", got)
+	}
+	if got := byName["fnm"].ManagedParents; got != nil {
+		t.Errorf("tool managed_parents = %v, want nil", got)
+	}
+}
+
+func TestRecordedGhExtensionTwoPassPrune(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux, jig.WithHandlers(kinds.GhExtension{}), jig.WithRecord(_recordPath))
+	ghTool := archiveTool(env, "gh", "2.0.0")
+	stack := manifest.Extra{Kind: manifest.KindGhExtension, Name: "stack", Requires: []string{"gh"}, Params: map[string]string{"repo": "GitHub/gh-stack"}}
+	m := &manifest.Manifest{Tools: map[string]manifest.Tool{"gh": ghTool}, Extras: []manifest.Extra{stack}}
+
+	ghPath := filepath.Join(_dirs.Bin, "gh")
+	stubInstalled(env, ghPath, "gh", "2.0.0")
+	env.Runner.Stub(jig.CommandResult{Stdout: "gh stack\tGitHub/gh-stack\tv1.0.0\n"}, ghPath, "extension", "list")
+
+	statuses := mustStatus(t, j, m)
+	plan := j.Plan(statuses, jig.PlanOptions{})
+	if !plan.Empty() {
+		t.Fatalf("adoption plan = %v, want empty", actionNames(plan))
+	}
+	if _, err := j.Apply(t.Context(), plan, nil); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("record after adoption = %+v, want gh and stack", entries)
+	}
+	byName := map[string]jig.RecordEntry{}
+	for _, entry := range entries {
+		byName[entry.Name] = entry
+	}
+	if byName["gh"].ManagedParents != nil {
+		t.Errorf("gh managed_parents = %v, want absent", byName["gh"].ManagedParents)
+	}
+	if got := byName["stack"].ManagedParents; !slices.Equal(got, []string{"gh"}) {
+		t.Errorf("stack managed_parents = %v, want [gh]", got)
+	}
+
+	env.Runner.Stub(jig.CommandResult{ExitCode: 1, Stderr: "gh failed"}, ghPath, "extension", "list")
+	first, err := j.PlanRemoveRecorded(&manifest.Manifest{Tools: map[string]manifest.Tool{}}, jig.RemoveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := actionNames(first); !slices.Equal(got, []string{"stack", "gh"}) {
+		t.Fatalf("first prune = %v, want stack then gh", got)
+	}
+	firstResults, err := j.Apply(t.Context(), first, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]jig.Result{}
+	for _, result := range firstResults {
+		found[result.Action.Name] = result
+	}
+	stackResult, ok := found["stack"]
+	if !ok {
+		t.Fatal("first prune has no stack result")
+	}
+	wantStackErr := "check stack before removing: " + ghPath + " extension list: exit code 1: gh failed"
+	if stackResult.Skipped || stackResult.Err == nil || stackResult.Err.Error() != wantStackErr {
+		t.Errorf("first prune stack result = %+v, want exact failed error %q", stackResult, wantStackErr)
+	}
+	if errors.Is(stackResult.Err, jig.ErrNotManaged) || errors.Is(stackResult.Err, jig.ErrNotInstalled) {
+		t.Errorf("first prune stack error = %v, want ordinary removal failure", stackResult.Err)
+	}
+	gh, ok := found["gh"]
+	if !ok {
+		t.Fatal("first prune has no gh result")
+	}
+	if gh.Skipped || gh.Err != nil {
+		t.Errorf("first prune gh result = %+v, want succeeded and not skipped", gh)
+	}
+	if env.FS.Exists(ghPath) {
+		t.Error("gh after first prune is still present")
+	}
+	entries, err = j.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name != "stack" || !slices.Equal(entries[0].ManagedParents, []string{"gh"}) {
+		t.Fatalf("record after first prune = %+v, want stack with [gh]", entries)
+	}
+
+	before := len(env.Runner.Calls())
+	second, err := j.PlanRemoveRecorded(&manifest.Manifest{Tools: map[string]manifest.Tool{}}, jig.RemoveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := j.Apply(t.Context(), second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = results.Err()
+	if !errors.Is(err, jig.ErrNotManaged) {
+		t.Fatalf("second prune error = %v, want ErrNotManaged", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "gh is not managed by jig") {
+		t.Fatalf("second prune error = %v, want gh is not managed by jig", err)
+	}
+	if got := len(env.Runner.Calls()); got != before {
+		t.Fatalf("second prune runner calls changed from %d to %d, want none", before, got)
+	}
+	if got, err := j.Record(); err != nil || len(got) != 0 {
+		t.Fatalf("record after second prune = %+v, %v; want empty", got, err)
 	}
 }
 

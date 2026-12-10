@@ -79,11 +79,15 @@ func (UVTool) Install(ctx context.Context, env jig.Env, e manifest.Extra) error 
 // Remove implements jig.Handler. The pre_uninstall hook only undoes the
 // tool's own side effects, so its failure does not stop the removal.
 func (h UVTool) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	uv, err := env.ManagedCommand("uv")
+	if err != nil {
+		return err
+	}
 	return removeIfInstalled(ctx, h, env, e, func() error {
 		if len(e.Hooks.PreUninstall) > 0 {
 			_, _ = env.Mutate(ctx, nil, toolExecutable(env, e), e.Hooks.PreUninstall...)
 		}
-		_, err := env.Mutate(ctx, nil, env.Command("uv"), "tool", "uninstall", e.Name)
+		_, err := env.Mutate(ctx, nil, uv, "tool", "uninstall", e.Name)
 		return err
 	})
 }
