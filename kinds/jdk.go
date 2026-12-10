@@ -64,6 +64,10 @@ func (JDK) Install(ctx context.Context, env jig.Env, e manifest.Extra) error {
 // Remove implements jig.Handler. Coursier has no uninstall command, so the
 // JDK directory is deleted after confirming it belongs to Coursier's cache.
 func (h JDK) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	_, err := env.ManagedCommand("cs")
+	if err != nil {
+		return err
+	}
 	d, err := detectOne(ctx, h, env, e)
 	if err != nil {
 		return err

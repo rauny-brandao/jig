@@ -65,6 +65,10 @@ type uvPythonListEntry struct {
 
 // Remove implements jig.Handler.
 func (h UVPython) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	uv, err := env.ManagedCommand("uv")
+	if err != nil {
+		return err
+	}
 	d, err := detectOne(ctx, h, env, e)
 	if err != nil {
 		return fmt.Errorf("check %s before removing: %w", e.Name, err)
@@ -74,7 +78,7 @@ func (h UVPython) Remove(ctx context.Context, env jig.Env, e manifest.Extra) err
 	}
 
 	pin := e.Param("version")
-	result, err := env.Probe(ctx, env.Command("uv"), "python", "list", "--only-installed", "--managed-python", "--no-config", "--output-format", "json", "--", pin)
+	result, err := env.Probe(ctx, uv, "python", "list", "--only-installed", "--managed-python", "--no-config", "--output-format", "json", "--", pin)
 	if err != nil {
 		return err
 	}
@@ -87,7 +91,7 @@ func (h UVPython) Remove(ctx context.Context, env jig.Env, e manifest.Extra) err
 	if err != nil {
 		return err
 	}
-	_, err = env.Mutate(ctx, nil, env.Command("uv"), "python", "uninstall", "--no-config", "--", key)
+	_, err = env.Mutate(ctx, nil, uv, "python", "uninstall", "--no-config", "--", key)
 	return err
 }
 

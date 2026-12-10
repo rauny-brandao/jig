@@ -38,9 +38,10 @@ const _recordFormat = 1
 // the plan's statuses found installed are added too, so a machine set up
 // before the record existed is recorded on its next Apply, even of an empty
 // plan. Extras checked WithCommandsFromPath are not added, because they were
-// found through tools jig may not manage. An unreadable record is replaced
-// with what Apply knows, and Apply reports that it was. Apply record read or
-// write failures wrap ErrRecordUpdate.
+// found through tools jig may not manage. Extras also record ManagedParents;
+// see PlanRemoveRecorded. An unreadable record is replaced with what Apply
+// knows, and Apply reports that it was. Apply record read or write failures
+// wrap ErrRecordUpdate.
 func WithRecord(path string) Option {
 	return func(j *Jig) { j.recordPath = path }
 }
@@ -55,6 +56,13 @@ type RecordEntry struct {
 	Asset manifest.Asset `json:"asset,omitzero"`
 	// Extra is set for extras: its handler removes it.
 	Extra manifest.Extra `json:"extra,omitzero"`
+	// ManagedParents is set for extras: the tools in the extra's requires
+	// closure, direct or through other extras, that the manifest declared with
+	// an asset for this platform when Apply recorded the extra, sorted. A
+	// non-nil empty list means jig managed none of them. Nil means the entry
+	// was written before this field existed, and PlanRemoveRecorded then
+	// treats every tool as listed.
+	ManagedParents []string `json:"managed_parents,omitzero"`
 }
 
 type recordFile struct {
@@ -78,25 +86,36 @@ func (j *Jig) Record() ([]RecordEntry, error) {
 //
 // Use the current manifest as keep to remove items it no longer declares,
 // and nil to uninstall everything without asking the tools that own the
-// extras. opts.Select sees each recorded item as a Status with Name, Kind,
-// Have, Asset and Extra set and no State. It returns an error wrapping
-// ErrNoRecord when there is no record to read.
+// extras. Handlers reach a recorded tool at its recorded asset, and a tool
+// that is only kept at keep's. A tool that an extra's entry lists in
+// ManagedParents, or any tool for an entry written before that field
+// existed, is never looked up on PATH: Env.ManagedCommand fails with
+// ErrNotManaged when the tool is neither recorded nor kept, and with
+// ErrNotInstalled when its managed binary is gone. opts.Select sees each
+// recorded item as a Status with Name, Kind, Have, Asset and Extra set and
+// no State. It returns an error wrapping ErrNoRecord when there is no
+// record to read.
 func (j *Jig) PlanRemoveRecorded(keep *manifest.Manifest, opts RemoveOptions) (Plan, error) {
 	entries, err := j.Record()
 	if err != nil {
 		return Plan{}, fmt.Errorf("plan removal: %w", err)
 	}
+	plan := Plan{source: j.recordSource(keep, entries)}
 	if keep != nil {
 		entries = slices.DeleteFunc(entries, func(e RecordEntry) bool { return declares(keep, e.Name) })
 	}
 
-	plan := Plan{source: j.recordSource(keep, entries)}
 	for _, e := range slices.Backward(dependencyOrder(entries)) {
 		s := Status{Name: e.Name, Kind: e.Kind, Have: e.Version, Asset: e.Asset, Extra: e.Extra}
 		if opts.Select != nil && !opts.Select(s) {
 			continue
 		}
-		plan.Actions = append(plan.Actions, actionFor(OpRemove, s))
+		a := actionFor(OpRemove, s)
+		if e.Kind != KindTool {
+			a.recorded = true
+			a.managedParents = e.ManagedParents
+		}
+		plan.Actions = append(plan.Actions, a)
 	}
 	return plan, nil
 }
@@ -131,7 +150,11 @@ func (j *Jig) updateRecord(plan Plan, results Results) error {
 					ver = prev.Version
 				}
 			}
-			byName[s.Name] = RecordEntry{Name: s.Name, Kind: s.Kind, Version: ver, Asset: s.Asset, Extra: s.Extra}
+			entry := RecordEntry{Name: s.Name, Kind: s.Kind, Version: ver, Asset: s.Asset, Extra: s.Extra}
+			if s.Kind != KindTool {
+				entry.ManagedParents = managedParents(plan.source, s.Extra, j.platform.Key())
+			}
+			byName[s.Name] = entry
 		}
 	}
 	for _, r := range results {
@@ -140,10 +163,46 @@ func (j *Jig) updateRecord(plan Plan, results Results) error {
 		case a.Op == OpRemove && (r.Err == nil || errors.Is(r.Err, ErrNotManaged)):
 			delete(byName, a.Name)
 		case a.Op != OpRemove && r.Err == nil && !r.Skipped:
-			byName[a.Name] = RecordEntry{Name: a.Name, Kind: a.Kind, Version: a.To, Asset: a.Asset, Extra: a.Extra}
+			entry := RecordEntry{Name: a.Name, Kind: a.Kind, Version: a.To, Asset: a.Asset, Extra: a.Extra}
+			if a.Kind != KindTool {
+				entry.ManagedParents = managedParents(plan.source, a.Extra, j.platform.Key())
+			}
+			byName[a.Name] = entry
 		}
 	}
 	return errors.Join(readErr, j.writeRecord(slices.SortedFunc(maps.Values(byName), byEntryName)))
+}
+
+// managedParents returns the sorted managed tool parents in the extra's
+// transitive requires closure. It always returns a non-nil list.
+func managedParents(m *manifest.Manifest, e manifest.Extra, platformKey string) []string {
+	parents := map[string]bool{}
+	if m == nil {
+		return []string{}
+	}
+	visited := map[string]bool{}
+	var visitExtra func(manifest.Extra)
+	visitExtra = func(extra manifest.Extra) {
+		if visited[extra.Name] {
+			return
+		}
+		visited[extra.Name] = true
+		for _, name := range extra.Requires {
+			if required, ok := m.Extra(name); ok {
+				visitExtra(required)
+				continue
+			}
+			if _, err := m.Asset(name, platformKey); err == nil {
+				parents[name] = true
+			}
+		}
+	}
+	visitExtra(e)
+	names := slices.Sorted(maps.Keys(parents))
+	if names == nil {
+		return []string{}
+	}
+	return names
 }
 
 // readRecord reads the record. The caller holds recordMu.
@@ -194,8 +253,8 @@ func (j *Jig) writeRecord(entries []RecordEntry) error {
 }
 
 // recordSource returns the manifest removals of recorded items run against:
-// keep, plus the recorded items it does not declare, so handlers can still
-// reach the tools and extras those items need.
+// keep, with recorded tools at the assets jig installed, plus the recorded extras keep
+// does not declare, so handlers can reach the tools and extras those items need.
 func (j *Jig) recordSource(keep *manifest.Manifest, entries []RecordEntry) *manifest.Manifest {
 	source := &manifest.Manifest{Tools: map[string]manifest.Tool{}}
 	if keep != nil {
@@ -205,7 +264,9 @@ func (j *Jig) recordSource(keep *manifest.Manifest, entries []RecordEntry) *mani
 	for _, e := range entries {
 		if e.Kind == KindTool {
 			source.Tools[e.Name] = manifest.Tool{Version: e.Version, Platforms: map[string]manifest.Asset{j.platform.Key(): e.Asset}}
-		} else {
+			continue
+		}
+		if keep == nil || !declares(keep, e.Name) {
 			source.Extras = append(source.Extras, e.Extra)
 		}
 	}

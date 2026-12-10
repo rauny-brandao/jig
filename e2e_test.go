@@ -5,6 +5,7 @@
 package jig_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -88,6 +89,55 @@ func TestEndToEnd(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dirs.Bin, executable(platform, "cowsay"))); err != nil {
 		t.Errorf("uv tool executable not in the bin directory: %v", err)
+	}
+
+	recordData, err := os.ReadFile(filepath.Join(root, "record.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		Format int                          `json:"format"`
+		Items  []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(recordData, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Format != 1 {
+		t.Errorf("e2e record format = %d, want 1", record.Format)
+	}
+	branchFound, ghFound := false, false
+	for _, item := range record.Items {
+		var name string
+		if err := json.Unmarshal(item["name"], &name); err != nil {
+			t.Fatalf("decode e2e record item name: %v", err)
+		}
+		switch name {
+		case "branch":
+			branchFound = true
+			raw, ok := item["managed_parents"]
+			if !ok {
+				t.Error("recorded gh extension branch has no managed_parents")
+				continue
+			}
+			var parents []string
+			if err := json.Unmarshal(raw, &parents); err != nil {
+				t.Fatalf("decode branch managed_parents: %v", err)
+			}
+			if len(parents) != 1 || parents[0] != "gh" {
+				t.Errorf("branch managed_parents = %v, want [gh]", parents)
+			}
+		case "gh":
+			ghFound = true
+			if _, ok := item["managed_parents"]; ok {
+				t.Error("tool entry gh unexpectedly has managed_parents")
+			}
+		}
+	}
+	if !branchFound {
+		t.Error("record does not contain the gh extension branch entry")
+	}
+	if !ghFound {
+		t.Error("record does not contain the gh tool entry")
 	}
 
 	// Extras are removed from the record, without the manifest, and checked

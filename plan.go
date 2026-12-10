@@ -45,6 +45,9 @@ type Action struct {
 	// item it requires is neither installed nor planned to run. Apply fails a
 	// blocked action without running it.
 	Blocked error
+
+	recorded       bool
+	managedParents []string
 }
 
 // Plan is the ordered list of changes Apply will make. Its internal seen

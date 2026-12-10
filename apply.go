@@ -177,13 +177,18 @@ func (j *Jig) Apply(ctx context.Context, plan Plan, onEvent func(Event)) (Result
 				info InstallInfo
 				err  error
 			)
+			actionEnv := env
+			if action.Op == OpRemove && action.Kind != KindTool && action.recorded {
+				actionEnv.recorded = true
+				actionEnv.managedParents = action.managedParents
+			}
 			for attempt := 1; attempt <= attempts; attempt++ {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					err = ctxErr
 					break
 				}
 				var attemptInfo InstallInfo
-				attemptInfo, err = j.apply(ctx, env, action)
+				attemptInfo, err = j.apply(ctx, actionEnv, action)
 				if err == nil {
 					info = attemptInfo
 					break

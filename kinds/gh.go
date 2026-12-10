@@ -170,8 +170,12 @@ func isHexSHA(s string) bool {
 
 // Remove implements jig.Handler.
 func (h GhExtension) Remove(ctx context.Context, env jig.Env, e manifest.Extra) error {
+	gh, err := env.ManagedCommand("gh")
+	if err != nil {
+		return err
+	}
 	return removeIfInstalled(ctx, h, env, e, func() error {
-		_, err := env.Mutate(ctx, nil, env.Command("gh"), "extension", "remove", e.Param("repo"))
+		_, err := env.Mutate(ctx, nil, gh, "extension", "remove", e.Param("repo"))
 		return err
 	})
 }

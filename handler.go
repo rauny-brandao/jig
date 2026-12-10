@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,8 +75,12 @@ type Env struct {
 	// and removals, which may download a lot.
 	ProbeTimeout, MutateTimeout time.Duration
 
-	command func(tool string) string
-	extra   func(name string) (manifest.Extra, bool)
+	command          func(tool string) string
+	managedBinary    func(tool string) (path string, declared, installed bool)
+	recorded         bool
+	managedParents   []string
+	commandsFromPath bool
+	extra            func(name string) (manifest.Extra, bool)
 }
 
 // Command returns how to invoke a tool: the managed binary when the manifest
@@ -85,6 +90,32 @@ func (e Env) Command(tool string) string {
 		return tool
 	}
 	return e.command(tool)
+}
+
+// ManagedCommand returns the command a handler's Remove should run for
+// tool. It returns Command(tool), nil, except while Apply removes an extra
+// that PlanRemoveRecorded planned, without WithCommandsFromPath, and the
+// extra's record entry lists tool in ManagedParents or predates that field.
+// Then tool must be one jig manages: the error wraps ErrNotManaged when it
+// is neither recorded nor kept, and ErrNotInstalled when its managed binary
+// is gone. On success the result equals Command(tool).
+func (e Env) ManagedCommand(tool string) (string, error) {
+	if !e.recorded || e.commandsFromPath {
+		return e.Command(tool), nil
+	}
+
+	listed := e.managedParents == nil || slices.Contains(e.managedParents, tool)
+	if !listed {
+		return e.Command(tool), nil
+	}
+	path, declared, installed := e.managedBinary(tool)
+	if !declared {
+		return "", fmt.Errorf("%s is not managed by jig: %w", tool, ErrNotManaged)
+	}
+	if !installed {
+		return "", fmt.Errorf("%s is not installed by jig: %w", tool, ErrNotInstalled)
+	}
+	return path, nil
 }
 
 // Extra returns another extra from the manifest, for kinds that depend on
