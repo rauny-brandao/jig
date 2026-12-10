@@ -68,7 +68,7 @@ j, err := jig.New(host.Deps(), dirs, manifest.Current(), jig.WithHandlers(kinds.
 if err != nil { … }
 if err := j.Validate(m); err != nil { … }
 
-statuses, err := j.Status(ctx, m)                      // ok, newer, missing, outdated or unsupported
+statuses, err := j.Status(ctx, m)                      // ok, newer, missing, incomplete, outdated or unsupported
 if err != nil { … }
 
 plan := j.Plan(statuses, jig.PlanOptions{})            // no side effects: print it for a dry run
@@ -185,7 +185,7 @@ if err != nil {
 ### Manifest fields
 
 Additional `tools` fields:
-- `extra_binaries` installs more files from the same archive (for example `uvx` next to `uv`).
+- `extra_binaries` installs more files from the same archive (for example `uvx` next to `uv`). If an otherwise-`ok` tool is missing an extra binary, `Status` reports it `incomplete`, lists the files in `MissingPaths`, and `Plan` reinstalls it; missing, outdated, and newer tools retain their existing states.
 - `sdk_dir` with `archive_format: sdk` keeps a whole SDK directory intact under `Dirs.Base`; `"."` installs the archive root and requires `install_dir`.
 - `install_dir` gives an SDK directory a stable name under `Dirs.Base` instead of using `sdk_dir`.
 - `binary_path` selects the executable at a path inside the archive for archive formats, or inside the SDK directory for `archive_format: sdk` (default `bin/<binary_name>`).

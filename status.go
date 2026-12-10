@@ -37,6 +37,10 @@ const (
 	// StateMissing means the item is not installed, or its version could
 	// not be read.
 	StateMissing State = "missing"
+	// StateIncomplete means the main binary reports a readable installed
+	// version (pinned or unpinned), but files the tool installs
+	// (extra_binaries) are missing. Plan reinstalls it.
+	StateIncomplete State = "incomplete"
 	// StateOutdated means an older version is installed, or one that
 	// differs from the pin and cannot be compared with it.
 	StateOutdated State = "outdated"
@@ -46,8 +50,10 @@ const (
 )
 
 // Installed reports whether the item is on the machine, at any version.
+// StateIncomplete counts as installed because its main binary is present;
+// only files from extra_binaries are missing.
 func (s State) Installed() bool {
-	return s == StateOK || s == StateNewer || s == StateOutdated
+	return s == StateOK || s == StateIncomplete || s == StateNewer || s == StateOutdated
 }
 
 // Status is the state of one manifest item on this machine.
@@ -60,6 +66,9 @@ type Status struct {
 	Want, Have string
 	// Location is where an extra lives, when its handler reports it.
 	Location string
+	// MissingPaths lists installed files that are absent for tools, in
+	// extra_binaries manifest order. It is nil for extras and StatusRecorded.
+	MissingPaths []string
 	// Err is set when the item's state could not be determined; it is then
 	// reported as missing.
 	Err error
@@ -80,7 +89,8 @@ type Status struct {
 
 // Status reports the state of every tool and extra in m: tools by name, then
 // extras in dependency order. Extras are only probed once everything they
-// require is installed; otherwise they are reported missing.
+// require is installed; otherwise they are reported missing. Incomplete tools
+// count as installed because their main binaries are present.
 func (j *Jig) Status(ctx context.Context, m *manifest.Manifest) ([]Status, error) {
 	if m == nil {
 		return nil, errors.New("status: manifest is nil")
@@ -244,6 +254,16 @@ func (j *Jig) toolStatus(ctx context.Context, name string, tool manifest.Tool) S
 	status.Asset = asset
 	status.Have = j.installedVersion(ctx, tool, asset)
 	status.State = compare(status.Have, status.Want)
+	if status.Have != "" && asset.ArchiveFormat != manifest.FormatSDK && asset.ArchiveFormat != manifest.FormatBinary {
+		for _, p := range j.extraBinaryPaths(asset) {
+			if !j.deps.FS.Exists(p) {
+				status.MissingPaths = append(status.MissingPaths, p)
+			}
+		}
+		if len(status.MissingPaths) > 0 && status.State == StateOK {
+			status.State = StateIncomplete
+		}
+	}
 	return status
 }
 

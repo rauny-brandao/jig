@@ -372,6 +372,15 @@ func New(deps Deps, dirs Dirs, platform manifest.Platform, opts ...Option) (*Jig
 	return j, nil
 }
 
+// extraBinaryPaths returns the full paths of an archive asset's extra binaries.
+func (j *Jig) extraBinaryPaths(asset manifest.Asset) []string {
+	paths := make([]string, len(asset.ExtraBinaries))
+	for i, extra := range asset.ExtraBinaries {
+		paths[i] = filepath.Join(j.dirs.Bin, path.Base(extra))
+	}
+	return paths
+}
+
 // BinaryPath returns where the asset's binary is installed: in Dirs.Bin for
 // a symlinked FormatSDK, otherwise inside the SDK directory for FormatSDK,
 // and in Dirs.Bin for other formats.
