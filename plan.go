@@ -24,8 +24,9 @@ const (
 	// version: one selected by PlanOptions.Downgrade, or any newer item
 	// when the plan is forced or the extra is marked reinstall: always.
 	OpDowngrade Op = "downgrade"
-	// OpReinstall installs the pinned version over the same version,
-	// because the plan was forced or the extra is marked reinstall: always.
+	// OpReinstall reinstalls an item already at the same version, repairs
+	// missing extra_binaries for an incomplete item (pinned or unpinned),
+	// or reinstalls an extra marked reinstall: always.
 	OpReinstall Op = "reinstall"
 	// OpRemove removes an installed item.
 	OpRemove Op = "remove"
@@ -36,7 +37,8 @@ type Action struct {
 	Op   Op
 	Name string
 	Kind Kind
-	// From is the installed version ("" when missing); To is the pinned one.
+	// From is the installed version ("" when missing); To is the wanted
+	// pinned version ("" for an unpinned item).
 	From, To string
 	Tool     manifest.Tool
 	Asset    manifest.Asset
@@ -124,6 +126,8 @@ func (j *Jig) Plan(statuses []Status, opts PlanOptions) Plan {
 		switch s.State {
 		case StateMissing:
 			op = OpInstall
+		case StateIncomplete:
+			op = OpReinstall
 		case StateOutdated:
 			op = OpUpgrade
 		case StateOK, StateNewer:

@@ -7,7 +7,6 @@ package jig
 import (
 	"errors"
 	"fmt"
-	"path"
 	"path/filepath"
 
 	"github.com/rauny-brandao/jig/manifest"
@@ -29,9 +28,7 @@ func (j *Jig) removeTool(action Action) error {
 		paths = append(paths, sdkDir)
 	} else {
 		paths = append(paths, j.BinaryPath(action.Asset))
-		for _, extra := range action.Asset.ExtraBinaries {
-			paths = append(paths, filepath.Join(j.dirs.Bin, path.Base(extra)))
-		}
+		paths = append(paths, j.extraBinaryPaths(action.Asset)...)
 	}
 
 	var (

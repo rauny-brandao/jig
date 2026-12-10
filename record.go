@@ -142,7 +142,11 @@ func (j *Jig) updateRecord(plan Plan, results Results) error {
 	for _, e := range entries {
 		byName[e.Name] = e
 	}
+	incompleteVersions := map[string]string{}
 	for _, s := range plan.seen {
+		if s.Kind == KindTool && s.State == StateIncomplete {
+			incompleteVersions[s.Name] = s.Have
+		}
 		if s.State.Installed() && !s.viaPath && !s.fromRecord {
 			ver := s.Have
 			if ver == "" {
@@ -163,7 +167,13 @@ func (j *Jig) updateRecord(plan Plan, results Results) error {
 		case a.Op == OpRemove && (r.Err == nil || errors.Is(r.Err, ErrNotManaged)):
 			delete(byName, a.Name)
 		case a.Op != OpRemove && r.Err == nil && !r.Skipped:
-			entry := RecordEntry{Name: a.Name, Kind: a.Kind, Version: a.To, Asset: a.Asset, Extra: a.Extra}
+			ver := a.To
+			if ver == "" && a.Kind == KindTool && a.Op == OpReinstall {
+				if have, ok := incompleteVersions[a.Name]; ok {
+					ver = have
+				}
+			}
+			entry := RecordEntry{Name: a.Name, Kind: a.Kind, Version: ver, Asset: a.Asset, Extra: a.Extra}
 			if a.Kind != KindTool {
 				entry.ManagedParents = managedParents(plan.source, a.Extra, j.platform.Key())
 			}

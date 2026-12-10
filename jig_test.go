@@ -89,10 +89,12 @@ func manifestOf(tools map[string]manifest.Tool) *manifest.Manifest {
 	return &manifest.Manifest{Tools: tools}
 }
 
-// stubInstalled makes the managed binary at path report ver.
+// stubInstalled makes the managed binary at path report ver and seeds an
+// archive tool's <name>x sibling so existing installed fixtures stay complete.
 func stubInstalled(env *jigtest.Env, path, name, ver string) {
 	env.FS.Seed(path, []byte("installed"), 0o755)
 	env.Runner.Stub(jig.CommandResult{Stdout: name + " version " + ver + "\n"}, path, "--version")
+	env.FS.Seed(filepath.Join(filepath.Dir(path), name+"x"), []byte("installed extra"), 0o755)
 }
 
 func TestNewRequiresDepsDirsAndPlatform(t *testing.T) {
@@ -164,6 +166,386 @@ func TestStatusReportsEachState(t *testing.T) {
 	}
 }
 
+func TestStatusReportsMissingArchiveExtras(t *testing.T) {
+	t.Run("pin and reinstall", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux)
+		tool := archiveTool(env, "x", "2.0.0")
+		asset := tool.Platforms["linux_amd64"]
+		asset.ExtraBinaries = []string{
+			"x_2.0.0/bin/zeta",
+			"x_2.0.0/bin/middle",
+			"x_2.0.0/bin/alpha",
+		}
+		tool.Platforms["linux_amd64"] = asset
+		m := manifestOf(map[string]manifest.Tool{"x": tool})
+		body := []byte("archive of x 2.0.0")
+		env.Extractor.Register(body, map[string]jigtest.File{
+			"x_2.0.0/bin/x":      {Data: []byte("x binary 2.0.0"), Mode: 0o755},
+			"x_2.0.0/bin/zeta":   {Data: []byte("zeta binary 2.0.0"), Mode: 0o755},
+			"x_2.0.0/bin/middle": {Data: []byte("middle binary 2.0.0"), Mode: 0o755},
+			"x_2.0.0/bin/alpha":  {Data: []byte("alpha binary 2.0.0"), Mode: 0o755},
+			"x_2.0.0/README":     {Data: []byte("readme")},
+		})
+		main := filepath.Join(_dirs.Bin, "x")
+		stubInstalled(env, main, "x", "2.0.0")
+		env.FS.Seed(filepath.Join(_dirs.Bin, "middle"), []byte("middle binary 2.0.0"), 0o755)
+
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 {
+			t.Fatalf("Status() = %+v, want one status", statuses)
+		}
+		s := statuses[0]
+		if s.State != jig.StateIncomplete || s.Have != "2.0.0" || s.Want != "2.0.0" {
+			t.Errorf("status = %+v, want incomplete at pin", s)
+		}
+		wantMissing := []string{
+			filepath.Join(_dirs.Bin, "zeta"),
+			filepath.Join(_dirs.Bin, "alpha"),
+		}
+		if !slices.Equal(s.MissingPaths, wantMissing) {
+			t.Errorf("MissingPaths = %v, want %v", s.MissingPaths, wantMissing)
+		}
+
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		if len(plan.Actions) != 1 || plan.Actions[0].Op != jig.OpReinstall || plan.Actions[0].From != "2.0.0" || plan.Actions[0].To != "2.0.0" {
+			t.Fatalf("plan = %+v, want one reinstall at the pin", plan.Actions)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := results.Err(); err != nil {
+			t.Fatalf("Apply() failed: %v", err)
+		}
+		assertBinary(t, env, filepath.Join(_dirs.Bin, "zeta"), "zeta binary 2.0.0")
+		assertBinary(t, env, filepath.Join(_dirs.Bin, "alpha"), "alpha binary 2.0.0")
+
+		fresh, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(fresh) != 1 || fresh[0].State != jig.StateOK || fresh[0].MissingPaths != nil {
+			t.Errorf("fresh status = %+v, want ok with nil MissingPaths", fresh)
+		}
+	})
+
+	t.Run("outdated", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux)
+		tool := archiveTool(env, "x", "2.0.0")
+		m := manifestOf(map[string]manifest.Tool{"x": tool})
+		stubInstalled(env, filepath.Join(_dirs.Bin, "x"), "x", "1.9.9")
+		extra := filepath.Join(_dirs.Bin, "xx")
+		if err := env.FS.Remove(extra); err != nil {
+			t.Fatal(err)
+		}
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statuses[0].State != jig.StateOutdated || !slices.Equal(statuses[0].MissingPaths, []string{extra}) {
+			t.Errorf("status = %+v, want outdated with missing extra", statuses[0])
+		}
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		if len(plan.Actions) != 1 || plan.Actions[0].Op != jig.OpUpgrade {
+			t.Errorf("plan = %+v, want upgrade", plan.Actions)
+		}
+	})
+
+	t.Run("newer", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux)
+		tool := archiveTool(env, "x", "2.0.0")
+		m := manifestOf(map[string]manifest.Tool{"x": tool})
+		stubInstalled(env, filepath.Join(_dirs.Bin, "x"), "x", "2.1.0")
+		extra := filepath.Join(_dirs.Bin, "xx")
+		if err := env.FS.Remove(extra); err != nil {
+			t.Fatal(err)
+		}
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statuses[0].State != jig.StateNewer || !slices.Equal(statuses[0].MissingPaths, []string{extra}) {
+			t.Errorf("status = %+v, want newer with missing extra", statuses[0])
+		}
+		if !j.Plan(statuses, jig.PlanOptions{}).Empty() {
+			t.Errorf("default plan touched newer tool: %+v", j.Plan(statuses, jig.PlanOptions{}).Actions)
+		}
+	})
+
+	t.Run("main absent", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		j := newJig(t, env, _linux)
+		tool := archiveTool(env, "x", "2.0.0")
+		statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"x": tool}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statuses[0].State != jig.StateMissing || statuses[0].MissingPaths != nil {
+			t.Errorf("status = %+v, want missing with nil MissingPaths", statuses[0])
+		}
+	})
+}
+
+func TestIncompleteToolStillProbesDependentExtra(t *testing.T) {
+	env := jigtest.NewEnv()
+	f := newFakes()
+	j := newJig(t, env, _linux, f.option())
+	tool := archiveTool(env, "gh", "2.0.0")
+	m := &manifest.Manifest{
+		Tools: map[string]manifest.Tool{"gh": tool},
+		Extras: []manifest.Extra{{
+			Kind: "ext", Name: "stack", Requires: []string{"gh"}, Reinstall: manifest.ReinstallAlways,
+		}},
+	}
+	stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+	if err := env.FS.Remove(filepath.Join(_dirs.Bin, "ghx")); err != nil {
+		t.Fatal(err)
+	}
+	f.ext.installed["stack"] = ""
+
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]jig.Status{}
+	for _, s := range statuses {
+		byName[s.Name] = s
+	}
+	if byName["gh"].State != jig.StateIncomplete {
+		t.Errorf("gh state = %s, want incomplete", byName["gh"].State)
+	}
+	if byName["stack"].State != jig.StateOK {
+		t.Errorf("stack state = %s, want ok", byName["stack"].State)
+	}
+	if calls := f.ext.Calls(); !slices.Equal(calls, []string{"detect stack"}) {
+		t.Errorf("ext calls = %v, want detect stack", calls)
+	}
+	selected := j.Plan(statuses, jig.PlanOptions{Select: jig.Named("stack")})
+	if len(selected.Actions) != 1 || selected.Actions[0].Name != "stack" || selected.Actions[0].Op != jig.OpReinstall || selected.Actions[0].Blocked != nil {
+		t.Errorf("selected plan = %+v, want one unblocked stack reinstall and no gh repair", selected.Actions)
+	}
+	defaultPlan := j.Plan(statuses, jig.PlanOptions{})
+	if len(defaultPlan.Actions) != 2 {
+		t.Fatalf("default plan = %+v, want gh and stack reinstalls", defaultPlan.Actions)
+	}
+	gh, stack := defaultPlan.Actions[0], defaultPlan.Actions[1]
+	if gh.Name != "gh" || gh.Kind != jig.KindTool || gh.Op != jig.OpReinstall || gh.From != "2.0.0" || gh.To != "2.0.0" || gh.Blocked != nil {
+		t.Errorf("default gh action = %+v, want unblocked reinstall gh 2.0.0->2.0.0", gh)
+	}
+	if stack.Name != "stack" || stack.Kind != jig.Kind("ext") || stack.Op != jig.OpReinstall || stack.From != "" || stack.To != "" || stack.Blocked != nil {
+		t.Errorf("default stack action = %+v, want unblocked reinstall stack", stack)
+	}
+}
+
+func TestPlanRemoveIncompleteTool(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	tool := archiveTool(env, "gh", "2.0.0")
+	m := manifestOf(map[string]manifest.Tool{"gh": tool})
+	stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+	if err := env.FS.Remove(filepath.Join(_dirs.Bin, "ghx")); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.Status(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].State != jig.StateIncomplete {
+		t.Fatalf("Status() = %+v, want one incomplete tool", statuses)
+	}
+	plan := j.PlanRemove(statuses, jig.RemoveOptions{})
+	if len(plan.Actions) != 1 || plan.Actions[0].Name != "gh" || plan.Actions[0].Op != jig.OpRemove {
+		t.Fatalf("PlanRemove() = %+v, want gh remove", plan.Actions)
+	}
+	results, err := j.Apply(t.Context(), plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply removal failed: %v", err)
+	}
+	if len(results) != 1 || results[0].Skipped || results[0].Err != nil {
+		t.Fatalf("Apply removal results = %+v, want one successful not-skipped result", results)
+	}
+	if env.FS.Exists(filepath.Join(_dirs.Bin, "gh")) {
+		t.Error("main binary remains after removal")
+	}
+}
+
+func TestStatusRecordedAndWithRecordForIncompleteTool(t *testing.T) {
+	t.Run("recorded ignores deleted extra", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		tool := archiveTool(env, "gh", "2.0.0")
+		m := manifestOf(map[string]manifest.Tool{"gh": tool})
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		entry := jig.RecordEntry{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: tool.Platforms["linux_amd64"]}
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+		stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+		if err := env.FS.Remove(filepath.Join(_dirs.Bin, "ghx")); err != nil {
+			t.Fatal(err)
+		}
+		live, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(live) != 1 || live[0].State != jig.StateIncomplete || live[0].MissingPaths == nil {
+			t.Errorf("live Status() = %+v, want incomplete with MissingPaths", live)
+		}
+		statuses, err := j.StatusRecorded(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 || statuses[0].State != jig.StateOK || statuses[0].MissingPaths != nil {
+			t.Errorf("StatusRecorded() = %+v, want ok with nil MissingPaths", statuses)
+		}
+	})
+
+	t.Run("reinstall preserves record", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		tool := archiveTool(env, "gh", "2.0.0")
+		m := manifestOf(map[string]manifest.Tool{"gh": tool})
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		entry := jig.RecordEntry{Name: "gh", Kind: jig.KindTool, Version: "2.0.0", Asset: tool.Platforms["linux_amd64"]}
+		if err := jigtest.SeedRecord(env.FS, _recordPath, []jig.RecordEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+		stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+		if err := env.FS.Remove(filepath.Join(_dirs.Bin, "ghx")); err != nil {
+			t.Fatal(err)
+		}
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 || statuses[0].State != jig.StateIncomplete {
+			t.Fatalf("live Status() = %+v, want incomplete", statuses)
+		}
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		if len(plan.Actions) != 1 || plan.Actions[0].Op != jig.OpReinstall {
+			t.Fatalf("Plan() = %+v, want one reinstall", plan.Actions)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := results.Err(); err != nil {
+			t.Fatal(err)
+		}
+		assertBinary(t, env, filepath.Join(_dirs.Bin, "ghx"), "ghx binary 2.0.0")
+		fresh, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(fresh) != 1 || fresh[0].State != jig.StateOK {
+			t.Errorf("fresh Status() = %+v, want ok", fresh)
+		}
+		entries, err := j.Record()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name != "gh" || entries[0].Version != "2.0.0" {
+			t.Errorf("record after reinstall = %+v, want gh at 2.0.0", entries)
+		}
+	})
+
+	t.Run("unpinned fixed asset preserves have", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		body := []byte("fixed unpinned gh archive")
+		url := "https://example.com/fixed-gh.tar.gz"
+		env.Fetcher.Serve(url, body)
+		env.Extractor.Register(body, map[string]jigtest.File{
+			"gh/bin/gh":  {Data: []byte("gh binary 2.0.0"), Mode: 0o755},
+			"gh/bin/ghx": {Data: []byte("ghx binary 2.0.0"), Mode: 0o755},
+		})
+		asset := manifest.Asset{
+			URL: url, ArchiveFormat: manifest.FormatTarGz, BinaryName: "gh",
+			BinaryPath: "gh/bin/gh", ExtraBinaries: []string{"gh/bin/ghx"}, SHA256: digest(body),
+		}
+		tool := manifest.Tool{
+			Platforms:     map[string]manifest.Asset{"linux_amd64": asset},
+			VerifyCommand: []string{"gh", "--version"}, VerifyPattern: "gh version {version}",
+		}
+		m := manifestOf(map[string]manifest.Tool{"gh": tool})
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+		if err := env.FS.Remove(filepath.Join(_dirs.Bin, "ghx")); err != nil {
+			t.Fatal(err)
+		}
+
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 || statuses[0].State != jig.StateIncomplete || statuses[0].Have != "2.0.0" || statuses[0].Want != "" {
+			t.Fatalf("live Status() = %+v, want incomplete unpinned at Have 2.0.0", statuses)
+		}
+		plan := j.Plan(statuses, jig.PlanOptions{})
+		if len(plan.Actions) != 1 || plan.Actions[0].Op != jig.OpReinstall || plan.Actions[0].From != "2.0.0" || plan.Actions[0].To != "" {
+			t.Fatalf("Plan() = %+v, want unpinned reinstall from Have", plan.Actions)
+		}
+		results, err := j.Apply(t.Context(), plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := results.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 1 || results[0].Skipped || results[0].Err != nil {
+			t.Fatalf("unpinned repair results = %+v, want one successful not-skipped result", results)
+		}
+		assertBinary(t, env, filepath.Join(_dirs.Bin, "ghx"), "ghx binary 2.0.0")
+		entries, err := j.Record()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name != "gh" || entries[0].Version != "2.0.0" {
+			t.Errorf("record after unpinned reinstall = %+v, want gh at Have 2.0.0", entries)
+		}
+	})
+
+	t.Run("failed repair retains have", func(t *testing.T) {
+		env := jigtest.NewEnv()
+		tool := archiveTool(env, "gh", "2.0.0")
+		m := manifestOf(map[string]manifest.Tool{"gh": tool})
+		j := newJig(t, env, _linux, jig.WithRecord(_recordPath))
+		stubInstalled(env, filepath.Join(_dirs.Bin, "gh"), "gh", "2.0.0")
+		if err := env.FS.Remove(filepath.Join(_dirs.Bin, "ghx")); err != nil {
+			t.Fatal(err)
+		}
+		env.Fetcher.Fail("https://example.com/gh/v2.0.0/gh_2.0.0.tar.gz", errors.New("repair failed"))
+
+		statuses, err := j.Status(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 || statuses[0].State != jig.StateIncomplete || statuses[0].Have != "2.0.0" {
+			t.Fatalf("live Status() = %+v, want incomplete at Have 2.0.0", statuses)
+		}
+		results, err := j.Apply(t.Context(), j.Plan(statuses, jig.PlanOptions{}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if results.Err() == nil {
+			t.Fatal("failed repair reported success")
+		}
+		entries, err := j.Record()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name != "gh" || entries[0].Version != "2.0.0" {
+			t.Errorf("record after failed repair = %+v, want gh at Have 2.0.0", entries)
+		}
+	})
+}
+
 func TestStatusComparesToolVersions(t *testing.T) {
 	tests := []struct {
 		have, want string
@@ -193,6 +575,7 @@ func TestStatusComparesToolVersions(t *testing.T) {
 			tool.Version = tt.want
 			tool.VerifyPattern = "x {version}"
 			env.FS.Seed(filepath.Join(_dirs.Bin, "x"), []byte("x"), 0o755)
+			env.FS.Seed(filepath.Join(_dirs.Bin, "xx"), []byte("xx"), 0o755)
 			env.Runner.Stub(jig.CommandResult{Stdout: "x " + tt.have + "\n"}, filepath.Join(_dirs.Bin, "x"), "--version")
 
 			statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"x": tool}))
@@ -255,6 +638,8 @@ func TestStatusChecksTheSDKBinary(t *testing.T) {
 	j := newJig(t, env, _linux)
 	tool := sdkTool(env, "2.0.0")
 	asset, _ := tool.Asset(_linux.Key())
+	asset.ExtraBinaries = []string{"sdkx"}
+	tool.Platforms[_linux.Key()] = asset
 	stubInstalled(env, j.BinaryPath(asset), "sdk", "2.0.0")
 
 	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"sdk": tool}))
@@ -264,8 +649,37 @@ func TestStatusChecksTheSDKBinary(t *testing.T) {
 	if statuses[0].State != jig.StateOK {
 		t.Errorf("state = %q, want ok", statuses[0].State)
 	}
+	if statuses[0].MissingPaths != nil {
+		t.Errorf("SDK MissingPaths = %v, want nil", statuses[0].MissingPaths)
+	}
 	if want := filepath.Join(_dirs.Base, "my-sdk", "bin", "sdk"); j.BinaryPath(asset) != want {
 		t.Errorf("BinaryPath = %q, want %q", j.BinaryPath(asset), want)
+	}
+}
+
+func TestStatusDoesNotProbeBinaryExtraBinaries(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	body := []byte("raw binary")
+	asset := manifest.Asset{
+		URL: "https://example.com/raw.bin", ArchiveFormat: manifest.FormatBinary,
+		BinaryName: "raw", ExtraBinaries: []string{"rawx"}, SHA256: digest(body),
+	}
+	tool := manifest.Tool{
+		Version: "1.0.0", Platforms: map[string]manifest.Asset{"linux_amd64": asset},
+		VerifyCommand: []string{"raw", "--version"}, VerifyPattern: "raw version {version}",
+	}
+	main := filepath.Join(_dirs.Bin, "raw")
+	stubInstalled(env, main, "raw", "1.0.0")
+	if err := env.FS.Remove(filepath.Join(_dirs.Bin, "rawx")); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := j.Status(t.Context(), manifestOf(map[string]manifest.Tool{"raw": tool}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].State != jig.StateOK || statuses[0].MissingPaths != nil {
+		t.Errorf("binary status = %+v, want ok with nil MissingPaths", statuses)
 	}
 }
 
@@ -323,6 +737,7 @@ func TestPlan(t *testing.T) {
 		{Name: "e", Kind: jig.KindTool, State: jig.StateNewer, Have: "1.1.0", Want: "1.0.0"},
 		{Name: "f", Kind: "npm", State: jig.StateNewer, Have: "2.1.0", Want: "2.0.0"},
 		{Name: "g", Kind: "npm", State: jig.StateMissing, Want: "3.0.0"},
+		{Name: "h", Kind: jig.KindTool, State: jig.StateIncomplete, Have: "4.0.0", Want: "4.0.0"},
 	}
 	j := newJig(t, jigtest.NewEnv(), _linux)
 
@@ -331,25 +746,25 @@ func TestPlan(t *testing.T) {
 		opts jig.PlanOptions
 		want []string
 	}{
-		{"default", jig.PlanOptions{}, []string{"install a", "upgrade b 0.9.0->1.0.0", "install g"}},
+		{"default", jig.PlanOptions{}, []string{"install a", "upgrade b 0.9.0->1.0.0", "install g", "reinstall h 4.0.0->4.0.0"}},
 		{"force", jig.PlanOptions{Force: true}, []string{
 			"install a", "upgrade b 0.9.0->1.0.0", "reinstall c 1.0.0->1.0.0",
-			"downgrade e 1.1.0->1.0.0", "downgrade f 2.1.0->2.0.0", "install g",
+			"downgrade e 1.1.0->1.0.0", "downgrade f 2.1.0->2.0.0", "install g", "reinstall h 4.0.0->4.0.0",
 		}},
 		{"select named", jig.PlanOptions{Select: jig.Named("b", "d")}, []string{"upgrade b 0.9.0->1.0.0"}},
 		{"select of kind", jig.PlanOptions{Select: jig.OfKind("npm")}, []string{"install g"}},
-		{"select func", jig.PlanOptions{Select: func(s jig.Status) bool { return s.Name > "f" }}, []string{"install g"}},
+		{"select func", jig.PlanOptions{Select: func(s jig.Status) bool { return s.Name > "f" }}, []string{"install g", "reinstall h 4.0.0->4.0.0"}},
 		{"select no names", jig.PlanOptions{Select: jig.Named()}, nil},
 		{"select no kinds", jig.PlanOptions{Select: jig.OfKind(), Force: true}, nil},
 		{"downgrade", jig.PlanOptions{Downgrade: jig.Named("e", "c")}, []string{
-			"install a", "upgrade b 0.9.0->1.0.0", "downgrade e 1.1.0->1.0.0", "install g",
+			"install a", "upgrade b 0.9.0->1.0.0", "downgrade e 1.1.0->1.0.0", "install g", "reinstall h 4.0.0->4.0.0",
 		}},
 		{"downgrade with force", jig.PlanOptions{Downgrade: jig.OfKind("npm"), Force: true}, []string{
 			"install a", "upgrade b 0.9.0->1.0.0", "reinstall c 1.0.0->1.0.0",
-			"downgrade e 1.1.0->1.0.0", "downgrade f 2.1.0->2.0.0", "install g",
+			"downgrade e 1.1.0->1.0.0", "downgrade f 2.1.0->2.0.0", "install g", "reinstall h 4.0.0->4.0.0",
 		}},
 		{"downgrade outside select", jig.PlanOptions{Select: jig.OfKind("npm"), Downgrade: jig.Named("e")}, []string{"install g"}},
-		{"downgrade nothing", jig.PlanOptions{Downgrade: jig.Named()}, []string{"install a", "upgrade b 0.9.0->1.0.0", "install g"}},
+		{"downgrade nothing", jig.PlanOptions{Downgrade: jig.Named()}, []string{"install a", "upgrade b 0.9.0->1.0.0", "install g", "reinstall h 4.0.0->4.0.0"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -408,6 +823,7 @@ func TestFilters(t *testing.T) {
 func TestStateInstalled(t *testing.T) {
 	for state, want := range map[jig.State]bool{
 		jig.StateOK:          true,
+		jig.StateIncomplete:  true,
 		jig.StateNewer:       true,
 		jig.StateOutdated:    true,
 		jig.StateMissing:     false,

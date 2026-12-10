@@ -87,6 +87,44 @@ func TestEndToEnd(t *testing.T) {
 	if !j.Plan(installed, jig.PlanOptions{Select: selected}).Empty() {
 		t.Error("a second install plan is not empty")
 	}
+
+	uvx := filepath.Join(dirs.Bin, executable(platform, "uvx"))
+	if err := os.Remove(uvx); err != nil {
+		t.Fatalf("delete uv extra %s: %v", uvx, err)
+	}
+	withMissingUVX := status(t, j, m)
+	uvStatus, uvKindExtraInstalled := jig.Status{}, false
+	for _, s := range withMissingUVX {
+		if s.Name == "uv" {
+			uvStatus = s
+		}
+		if s.Kind == jig.Kind("uv-tool") && s.State.Installed() {
+			uvKindExtraInstalled = true
+		}
+	}
+	if uvStatus.State != jig.StateIncomplete {
+		t.Errorf("uv after deleting uvx: %s (missing %v), want incomplete", uvStatus.State, uvStatus.MissingPaths)
+	}
+	if !uvKindExtraInstalled {
+		t.Error("uv-kind extra is not still installed after deleting uvx")
+	}
+	reinstall := j.Plan(withMissingUVX, jig.PlanOptions{Select: selected})
+	remove(t, j, reinstall)
+	if _, err := os.Stat(uvx); err != nil {
+		t.Errorf("uvx was not restored: %v", err)
+	}
+	repaired := status(t, j, m)
+	for _, s := range repaired {
+		if s.Name == "uv" {
+			if s.State != jig.StateOK || s.MissingPaths != nil {
+				t.Errorf("uv after reinstall = %s (missing %v), want ok with nil MissingPaths", s.State, s.MissingPaths)
+			}
+		}
+		if s.Kind == jig.Kind("uv-tool") && !s.State.Installed() {
+			t.Errorf("uv-kind extra %s is not installed after uvx reinstall: %s", s.Name, s.State)
+		}
+	}
+
 	if _, err := os.Stat(filepath.Join(dirs.Bin, executable(platform, "cowsay"))); err != nil {
 		t.Errorf("uv tool executable not in the bin directory: %v", err)
 	}
