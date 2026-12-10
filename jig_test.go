@@ -5,6 +5,9 @@
 package jig_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,7 +19,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -43,6 +49,28 @@ var (
 		Home:  _home,
 	}
 )
+
+type failingAssetExtractor struct {
+	jig.Extractor
+	calls atomic.Int32
+	err   error
+}
+
+type mutatingAssetExtractor struct {
+	*jigtest.Extractor
+}
+
+func (e *mutatingAssetExtractor) ExtractAsset(info jig.ExtractInfo, archivePath string, format manifest.Format, destDir string) ([]string, error) {
+	if len(info.Asset.ExtraBinaries) != 0 {
+		info.Asset.ExtraBinaries[0] = "mutated/mutated"
+	}
+	return e.Extractor.ExtractAsset(info, archivePath, format, destDir)
+}
+
+func (e *failingAssetExtractor) ExtractAsset(jig.ExtractInfo, string, manifest.Format, string) ([]string, error) {
+	e.calls.Add(1)
+	return nil, e.err
+}
 
 func digest(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -854,8 +882,9 @@ func install(t *testing.T, j *jig.Jig, m *manifest.Manifest) (jig.Results, []jig
 func TestApplyInstallsFromArchive(t *testing.T) {
 	env := jigtest.NewEnv()
 	j := newJig(t, env, _linux)
+	tool := archiveTool(env, "gh", "2.1.0")
 
-	results, events := install(t, j, manifestOf(map[string]manifest.Tool{"gh": archiveTool(env, "gh", "2.1.0")}))
+	results, events := install(t, j, manifestOf(map[string]manifest.Tool{"gh": tool}))
 
 	if err := results.Err(); err != nil {
 		t.Fatalf("Apply() failed: %v", err)
@@ -872,8 +901,211 @@ func TestApplyInstallsFromArchive(t *testing.T) {
 	if len(calls) != 1 || calls[0].Format != "tar.gz" || filepath.Base(calls[0].ArchivePath) != "gh_2.1.0.tar.gz" {
 		t.Errorf("extractor calls = %+v", calls)
 	}
+	if len(calls) == 1 {
+		wantAsset := tool.Platforms["linux_amd64"].Resolve("2.1.0")
+		if calls[0].Info.Name != "gh" || calls[0].Info.Version != "2.1.0" || !reflect.DeepEqual(calls[0].Info.Asset, wantAsset) {
+			t.Errorf("extract info = %+v, want name gh, version 2.1.0, asset %+v", calls[0].Info, wantAsset)
+		}
+	}
 	if got := eventTypes(events); !slices.Equal(got, []string{"started gh", "succeeded gh"}) {
 		t.Errorf("events = %v", got)
+	}
+}
+
+func TestApplyPlainExtractorFallbackHasZeroInfo(t *testing.T) {
+	env := jigtest.NewEnv()
+	deps := env.Deps()
+	deps.Extractor = struct{ jig.Extractor }{env.Extractor}
+	j, err := jig.New(deps, _dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := archiveTool(env, "gh", "2.1.0")
+
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"gh": tool}))
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+	calls := env.Extractor.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("extractor calls = %+v, want 1", calls)
+	}
+	if !reflect.DeepEqual(calls[0].Info, jig.ExtractInfo{}) {
+		t.Errorf("plain Extract call info = %+v, want zero", calls[0].Info)
+	}
+}
+
+func TestApplyAssetExtractorMutationDoesNotChangeExtraInstalls(t *testing.T) {
+	env := jigtest.NewEnv()
+	tool := archiveTool(env, "gh", "2.1.0")
+	deps := env.Deps()
+	deps.Extractor = &mutatingAssetExtractor{Extractor: env.Extractor}
+	j, err := jig.New(deps, _dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"gh": tool}))
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+	assertBinary(t, env, filepath.Join(_dirs.Bin, "ghx"), "ghx binary 2.1.0")
+	if env.FS.Exists(filepath.Join(_dirs.Bin, "mutated")) {
+		t.Error("mutated extra binary was installed")
+	}
+}
+
+func TestApplyUnpinnedToolHasEmptyExtractVersion(t *testing.T) {
+	env := jigtest.NewEnv()
+	j := newJig(t, env, _linux)
+	body := []byte("unpinned archive")
+	url := "https://example.com/unpinned/tool.tar.gz"
+	env.Fetcher.Serve(url, body)
+	env.Extractor.Register(body, map[string]jigtest.File{
+		"tool/bin/tool": {Data: []byte("tool binary"), Mode: 0o755},
+	})
+	tool := manifest.Tool{
+		Platforms: map[string]manifest.Asset{"linux_amd64": {
+			URL: url, ArchiveFormat: manifest.FormatTarGz, BinaryName: "tool", BinaryPath: "tool/bin/tool", SHA256: digest(body),
+		}},
+	}
+
+	results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"tool": tool}))
+	if err := results.Err(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+	calls := env.Extractor.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("extractor calls = %+v, want 1", calls)
+	}
+	if calls[0].Info.Name != "tool" || calls[0].Info.Version != "" {
+		t.Errorf("extract info = %+v, want tool with empty version", calls[0].Info)
+	}
+}
+
+func TestApplyAssetExtractorErrorIsNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "url deadline", err: &url.Error{Op: "extract", URL: "archive", Err: context.DeadlineExceeded}},
+		{name: "network deadline", err: &net.OpError{Op: "extract", Net: "archive", Err: context.DeadlineExceeded}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := jigtest.NewEnv()
+			tool := archiveTool(env, "gh", "2.1.0")
+			extractor := &failingAssetExtractor{Extractor: env.Extractor, err: tc.err}
+			deps := env.Deps()
+			deps.Extractor = extractor
+			var callbackCalls atomic.Int32
+			j, err := jig.New(deps, _dirs, _linux, jig.WithRetry(jig.RetryPolicy{
+				Attempts: 3,
+				ShouldRetry: func(jig.Action, error) bool {
+					callbackCalls.Add(1)
+					return true
+				},
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"gh": tool}))
+			if err := results.Err(); err == nil || !errors.Is(err, tc.err) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Apply() error = %v, want wrapped deadline extraction failure", err)
+			}
+			if calls := extractor.calls.Load(); calls != 1 {
+				t.Errorf("AssetExtractor calls = %d, want 1", calls)
+			}
+			if calls := callbackCalls.Load(); calls != 0 {
+				t.Errorf("always-retry callback calls = %d, want 0 for extraction errors", calls)
+			}
+		})
+	}
+}
+
+func TestApplyAssetExtractorScopesAbsoluteSymlinks(t *testing.T) {
+	skipDir := t.TempDir()
+	if err := os.Symlink("target", filepath.Join(skipDir, "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	binary := []byte("vm tool")
+	for _, entry := range []struct {
+		header tar.Header
+		data   []byte
+	}{
+		{header: tar.Header{Name: "rootfs/bin/tool", Mode: 0o755, Size: int64(len(binary)), Typeflag: tar.TypeReg}, data: binary},
+		{header: tar.Header{Name: "rootfs/bin/sh", Typeflag: tar.TypeSymlink, Linkname: "/bin/busybox", Mode: 0o777}},
+	} {
+		if err := tw.WriteHeader(&entry.header); err != nil {
+			t.Fatal(err)
+		}
+		if len(entry.data) != 0 {
+			if _, err := tw.Write(entry.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body := buf.Bytes()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(server.Close)
+
+	asset := manifest.Asset{
+		URL: server.URL + "/tool.tar.gz", ArchiveFormat: manifest.FormatTarGz,
+		BinaryName: "tool", BinaryPath: "rootfs/bin/tool", SHA256: digest(body),
+	}
+	root := t.TempDir()
+	dirs := jig.Dirs{Base: filepath.Join(root, "base"), Bin: filepath.Join(root, "bin"), Cache: filepath.Join(root, "cache"), Home: root}
+	deps := host.Deps()
+	deps.Extractor = vmAssetExtractor{Extractor: archive.Extractor{}}
+	j, err := jig.New(deps, dirs, _linux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		wantErr bool
+	}{
+		{name: "vm"},
+		{name: "other", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := jig.Plan{Actions: []jig.Action{{Op: jig.OpInstall, Name: tc.name, Kind: jig.KindTool, To: "1.0.0", Asset: asset}}}
+			results, applyErr := j.Apply(t.Context(), plan, nil)
+			if applyErr != nil {
+				t.Fatalf("Apply() error = %v", applyErr)
+			}
+			err = results.Err()
+			if tc.wantErr {
+				if !errors.Is(err, archive.ErrUnsafePath) {
+					t.Fatalf("Apply() error = %v, want ErrUnsafePath", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Apply() failed: %v", err)
+			}
+			data, err := os.ReadFile(filepath.Join(dirs.Bin, "tool"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != "vm tool" {
+				t.Errorf("installed binary = %q, want vm tool", data)
+			}
+		})
 	}
 }
 
@@ -1110,19 +1342,20 @@ func TestApplyInstallsAndReplacesAnSDK(t *testing.T) {
 
 func TestApplyInstallsSDKArchiveFormatsByURL(t *testing.T) {
 	tests := []struct {
+		name string
 		ext  string
 		want manifest.Format
 	}{
-		{".zip", manifest.FormatZip},
-		{".tar.gz", manifest.FormatTarGz},
-		{".tgz", manifest.FormatTarGz},
-		{".tar.xz", manifest.FormatTarXz},
-		{".txz", manifest.FormatTarXz},
-		{".tar.bz2", manifest.FormatTarBz2},
-		{".tbz2", manifest.FormatTarBz2},
+		{"sdk_zip", ".zip", manifest.FormatZip},
+		{"sdk_targz", ".tar.gz", manifest.FormatTarGz},
+		{"sdk_tgz", ".tgz", manifest.FormatTarGz},
+		{"sdk_tarxz", ".tar.xz", manifest.FormatTarXz},
+		{"sdk_txz", ".txz", manifest.FormatTarXz},
+		{"sdk_tarbz2", ".tar.bz2", manifest.FormatTarBz2},
+		{"sdk_tbz2", ".tbz2", manifest.FormatTarBz2},
 	}
 	for _, tt := range tests {
-		t.Run(tt.ext, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			env := jigtest.NewEnv()
 			j := newJig(t, env, _linux)
 			tool := sdkTool(env, "2.0.0")
@@ -1136,12 +1369,19 @@ func TestApplyInstallsSDKArchiveFormatsByURL(t *testing.T) {
 			asset.SHA256 = digest(body)
 			tool.Platforms["linux_amd64"] = asset
 
-			results, _ := install(t, j, manifestOf(map[string]manifest.Tool{"sdk": tool}))
+			results, _ := install(t, j, manifestOf(map[string]manifest.Tool{tt.name: tool}))
 			if err := results.Err(); err != nil {
 				t.Fatalf("Apply() failed: %v", err)
 			}
 			if calls := env.Extractor.Calls(); len(calls) != 1 || calls[0].Format != tt.want {
 				t.Errorf("extractor calls = %+v, want format %q", calls, tt.want)
+			} else {
+				if calls[0].Info.Name != tt.name || calls[0].Info.Version != "2.0.0" {
+					t.Errorf("extract info = %+v, want %s 2.0.0", calls[0].Info, tt.name)
+				}
+				if calls[0].Info.Asset.ArchiveFormat != manifest.FormatSDK {
+					t.Errorf("extract asset archive format = %q, want sdk", calls[0].Info.Asset.ArchiveFormat)
+				}
 			}
 		})
 	}
@@ -2090,6 +2330,8 @@ func TestDefaultShouldRetry(t *testing.T) {
 		{name: "404", err: &fetch.StatusError{StatusCode: 404}, want: false},
 		{name: "net timeout", err: transientNetError{timeout: true}, want: true},
 		{name: "net refused", err: transientNetError{timeout: false}, want: true},
+		{name: "url deadline", err: &url.Error{Op: "Get", URL: "https://example.com", Err: context.DeadlineExceeded}, want: true},
+		{name: "network deadline", err: &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}, want: true},
 		{name: "EOF", err: io.EOF, want: true},
 		{name: "unexpected EOF", err: io.ErrUnexpectedEOF, want: true},
 		{name: "checksum", err: jig.ErrChecksumMismatch, want: false},

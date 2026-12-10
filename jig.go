@@ -64,6 +64,9 @@ func neverRetry(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return true
 	}
+	if _, ok := errors.AsType[*nonDownloadError](err); ok {
+		return true
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		if _, wrappedURL := errors.AsType[*url.Error](err); wrappedURL {
 			return false
@@ -82,9 +85,6 @@ func neverRetry(err error) bool {
 		return true
 	}
 	if _, ok := errors.AsType[*invalidManifestSHA256Error](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*nonDownloadError](err); ok {
 		return true
 	}
 	return false
@@ -198,6 +198,26 @@ type VerifyingFetcher interface {
 // returns the paths it created.
 type Extractor interface {
 	Extract(archivePath string, format manifest.Format, destDir string) ([]string, error)
+}
+
+// ExtractInfo identifies the tool asset an extractor is handling.
+type ExtractInfo struct {
+	// Name is the action's tool name.
+	Name string
+	// Version is the action's pinned version. It is empty for an unpinned tool.
+	Version string
+	// Asset is the resolved platform asset, with {version} replaced.
+	Asset manifest.Asset
+}
+
+// AssetExtractor is an optional extractor interface for tool archives and SDKs.
+// When it is present, jig calls ExtractAsset instead of Extract. If a dependency
+// only implements Extractor, fallback behavior is unchanged and the call goes
+// through Extract. host.Deps uses a strict Extractor. Wrappers of an Extractor
+// should forward ExtractAsset, as with Symlinker and DirReader.
+type AssetExtractor interface {
+	Extractor
+	ExtractAsset(info ExtractInfo, archivePath string, format manifest.Format, destDir string) ([]string, error)
 }
 
 // CommandResult is the captured outcome of a command that ran.
